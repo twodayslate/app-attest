@@ -1,15 +1,15 @@
 import { createHash, X509Certificate } from "node:crypto";
 import { decode } from "cbor2";
-import { Certificate } from "pkijs";
+import { AsnError, Certificate } from "pkijs";
 import { verifyAttestation, verifyAssertion } from "node-app-attest";
-import { allowedExtensions, assertionExtensions, cborOptions, verifyMacPolicy } from "./policy.ts";
-import { verifyReceipt } from "./receipt.ts";
-import { InvalidProof } from "./proof.ts";
+import { allowedExtensions, assertionExtensions, cborOptions, verifyMacPolicy } from "./policy.js";
+import { verifyReceipt } from "./receipt.js";
+import { InvalidProof } from "./proof.js";
 import type { AppRegistration } from "./types";
 import type { AttestedKey } from "./store";
 
-export function decodeBase64(value: string): Buffer {
-  if (!value || value.length > 48_000 || !/^[A-Za-z0-9+/]+={0,2}$/.test(value)) throw new InvalidProof("Invalid base64");
+export function decodeBase64(value: string, maxChars = 48_000): Buffer {
+  if (!value || value.length > maxChars || !/^[A-Za-z0-9+/]+={0,2}$/.test(value)) throw new InvalidProof("Invalid base64");
   const bytes = Buffer.from(value, "base64");
   if (bytes.toString("base64") !== value) throw new InvalidProof("Invalid base64");
   return bytes;
@@ -40,7 +40,7 @@ function verifyCertificates(chain: Uint8Array[], now: number, requireMacPolicy: 
 // node-app-attest 2.2.0 reports proof failures as plain Errors. Keep the
 // adapter narrow so an unfamiliar runtime or library error remains retryable.
 const rejectedAttestations = new Set([
-  "invalid attestation", "number of decoded attestations is not 1", "invalid certificate",
+  "invalid attestation", "number of decoded attestations is not 1",
   "no sub CA certificate found", "no client CA certificate found",
   "sub CA certificate is not signed by Apple App Attestation Root CA",
   "client CA certificate is not signed by Apple App Attestation CA 1",
@@ -52,10 +52,20 @@ const rejectedAttestations = new Set([
   "bundle version is not allowed",
 ]);
 
-function verifyCredential(params: Parameters<typeof verifyAttestation>[0]) {
+function verifyCredential(params: Parameters<typeof verifyAttestation>[0], chain: Uint8Array[]) {
   try {
     return verifyAttestation(params);
   } catch (error) {
+    // The dependency masks every native X509Certificate exception with this
+    // message. Only reject the proof if an independent parser confirms bad DER.
+    if (error instanceof Error && error.message === "invalid certificate") {
+      try {
+        for (const der of chain) Certificate.fromBER(der);
+      } catch (cause) {
+        if (cause instanceof AsnError) throw new InvalidProof("Malformed certificate", { cause });
+        throw cause;
+      }
+    }
     if (error instanceof Error && rejectedAttestations.has(error.message)) {
       throw new InvalidProof(error.message, { cause: error });
     }
@@ -78,7 +88,7 @@ export async function attest(app: AppRegistration, keyId: string, challenge: str
     attestation: bytes, keyId, challenge, ...identity(appleAppId),
     allowDevelopmentEnvironment: app.allowDevelopmentEnvironment === true,
     authenticatorExtensions: app.authenticatorExtensions,
-  });
+  }, attStmt.x5c);
   if (!allowedExtensions(result, app.authenticatorExtensions, result.environment)) throw new InvalidProof("Disallowed app build");
   const now = Date.now();
   const macPolicyVerified = verifyCertificates(attStmt.x5c, now, app.macOSAppIds?.includes(appleAppId) === true);
@@ -90,16 +100,10 @@ export async function attest(app: AppRegistration, keyId: string, challenge: str
   return { ...result, appleAppId, macPolicyVerified, clientDataHash: clientDataHash.toString("base64") };
 }
 
-// Callers still construct the payload from the actual request. Check the challenge
-// in a defined position, never by searching for a substring anywhere in the body.
-export function bindsChallenge(payload: string | Buffer, appId: string, challenge: string): boolean {
+// Callers still construct the payload from the actual request. Check the
+// challenge in a defined position in each supported text format.
+export function textBindsChallenge(payload: string, appId: string, challenge: string): boolean {
   if (!challenge) return false;
-  if (typeof payload !== "string") {
-    const prefix = Buffer.from(challenge);
-    if (payload.subarray(0, prefix.length).equals(prefix)) return true;
-    // A caller may also transport the same UTF-8 canonical format as base64.
-    return bindsChallenge(new TextDecoder("utf-8", { fatal: true }).decode(payload), appId, challenge);
-  }
   if (payload.trimStart().startsWith("{")) {
     const data = JSON.parse(payload);
     return data.challenge === challenge && (data.appId === undefined || data.appId === appId);

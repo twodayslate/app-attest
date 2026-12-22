@@ -1,7 +1,9 @@
 import assert from "node:assert/strict";
-import { createHash, generateKeyPairSync, sign } from "node:crypto";
+import crypto, { createHash, generateKeyPairSync, sign } from "node:crypto";
 import { readFile, readdir } from "node:fs/promises";
+import { syncBuiltinESMExports } from "node:module";
 import { test } from "node:test";
+import worker from "../.wrangler/test-modules/src/index.js";
 import { decode, encode } from "cbor2";
 import { Miniflare, Log, LogLevel, convertV4MiniflareOptions } from "miniflare";
 
@@ -145,6 +147,50 @@ test("verified Apple enrollment stores the receipt and preserves counters on re-
   }, fixtureBindings(), fixtureTime);
 });
 
+test("a native certificate API outage leaves the same enrollment proof retryable", async (t) => {
+  await withWorker(async (mf, db) => {
+    const proof = await seedEnrollment(db, fixtureTime);
+    // Node lets us fault the native constructor used by node-app-attest without
+    // changing the Worker bundle. Retry in Workerd using the same D1 database.
+    const request = new Request("https://app-attest/v1/attest", {
+      method: "POST", body: JSON.stringify({ appId: "one", audience: "gateway", ...proof }),
+    });
+    const clock = t.mock.method(Date, "now", () => fixtureTime);
+    const outage = t.mock.method(crypto, "X509Certificate", function () {
+      throw new Error("Temporary certificate API outage");
+    });
+    syncBuiltinESMExports();
+    try {
+      const failed = await worker.fetch(request, { DB: db, ...fixtureBindings() });
+      assert.equal(outage.mock.callCount(), 1);
+      assert.equal(failed.status, 503);
+      assert.equal(await code(failed), "verification_unavailable");
+    } finally {
+      clock.mock.restore();
+      outage.mock.restore();
+      syncBuiltinESMExports();
+    }
+    assert.equal(await db.prepare("SELECT * FROM app_attest_keys").first(), null);
+    assert.equal(await db.prepare("SELECT * FROM app_attest_evidence").first(), null);
+    assert.equal((await db.prepare("SELECT challenge FROM app_attest_challenges").first()).challenge, proof.challenge);
+    assert.equal((await post(mf, "attest", proof)).status, 200);
+    assert.equal(await code(await post(mf, "attest", proof)), "invalid_challenge");
+  }, fixtureBindings(), fixtureTime);
+});
+
+test("malformed certificate data still consumes the enrollment challenge", async () => {
+  await withWorker(async (mf, db) => {
+    const proof = await seedEnrollment(db, fixtureTime);
+    const decoded = decode(Buffer.from(proof.attestation, "base64"));
+    decoded.attStmt.x5c[0] = Uint8Array.of(1, 2, 3);
+    const malformed = { ...proof, attestation: Buffer.from(encode(decoded)).toString("base64") };
+    const response = await post(mf, "attest", malformed);
+    assert.equal(response.status, 401);
+    assert.equal(await code(response), "invalid_attestation");
+    assert.equal(await code(await post(mf, "attest", proof)), "invalid_challenge");
+  }, fixtureBindings(), fixtureTime);
+});
+
 test("an unexpected receipt verifier error leaves the same enrollment proof retryable", async () => {
   // Fail first on the certificate chain (ASN.1 SEQUENCE), then the CMS
   // signed attributes (SET). The third attempt runs without an outage.
@@ -246,7 +292,8 @@ async function withSigningKey(run, bindings = {}) {
       .bind(keyId, apps.one.appleAppIds[0], publicKey.export({ format: "pem", type: "spki" })).run();
     async function proof(counter, audience = "gateway", extensions, format = "text") {
       const { challenge } = await (await post(mf, "challenge", { purpose: "assertion", audience })).json();
-      const payload = format === "binary" ? Buffer.concat([Buffer.from(challenge), sha256("binding")]) :
+      const payload = typeof format === "function" ? format(challenge) :
+        format === "binary" ? Buffer.concat([Buffer.from(challenge), sha256("binding")]) :
         format === "json" ? JSON.stringify({ appId: "one", challenge }) :
         format === "different" ? JSON.stringify({ challenge: "unrelated", comment: challenge }) :
         `test-v1\none\n${challenge}\nPOST\n/hello\n🌍`;
@@ -264,6 +311,28 @@ async function withSigningKey(run, bindings = {}) {
     await run(mf, db, proof);
   }, bindings);
 }
+
+test("text and base64 carry the same signed payloads through the size limit", async () => {
+  await withSigningKey(async (mf, db, proof) => {
+    let counter = 0;
+    for (const [size, suffix] of [[36_001, ""], [64_000, ""], [64_000, "🌍"], [64_001, ""]]) {
+      for (const base64 of [false, true]) {
+        const item = await proof(++counter, "gateway", undefined, (challenge) =>
+          `test-v1\none\n${challenge}\nPOST\n/`.padEnd(size - suffix.length, "x") + suffix);
+        const payload = base64
+          ? { ...item, payload: undefined, payloadBase64: Buffer.from(item.payload).toString("base64") }
+          : item;
+        const response = await post(mf, "verify", payload);
+        assert.equal(response.status, size > 64_000 ? 400 : 200, `size=${size} base64=${base64}`);
+      }
+    }
+    for (const size of [64_000, 64_001]) {
+      const item = await proof(++counter, "gateway", undefined, (challenge) =>
+        Buffer.concat([Buffer.from(challenge), Buffer.alloc(size - challenge.length, 0xff)]));
+      assert.equal((await post(mf, "verify", item)).status, size > 64_000 ? 400 : 200);
+    }
+  });
+});
 
 test("an updated app can use its enrolled key while stale and missing builds are rejected", async () => {
   await withSigningKey(async (mf, db, proof) => {

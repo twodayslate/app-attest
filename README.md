@@ -215,9 +215,11 @@ the request digest. Base64 of either supported text format is also accepted.
 Supply only one payload field. The Worker checks the challenge against the
 signed data. The caller remains responsible for including the actual request.
 
-Payload strings are limited to 64,000 UTF-16 code units; JSON request bodies to
-128,000. Attestation/assertion blobs use canonical base64, limited to 48,000
-characters. Decode failures are rejected.
+Text payloads are limited to 64,000 UTF-16 code units, whether sent directly or
+as base64. Binary payloads are limited to 64,000 decoded bytes. The full JSON
+request must fit within 128,000 UTF-16 code units, including any base64 expansion.
+Attestation and assertion blobs each have a separate limit of 48,000 base64
+characters. All base64 fields use canonical encoding.
 
 Failures are `{ok:false, code}` with HTTP 400 for malformed input, 401 for failed
 authentication, 413 for oversized input, and 503 for configuration/storage/service
@@ -272,8 +274,9 @@ npm run typecheck
 npm test
 ```
 
-Tests run the bundled Worker in Workerd with local D1, plus focused policy
-and receipt tests in Node. They cover production and development attestations,
+The test command compiles a TypeScript consumer of both package exports, runs
+the bundled Worker in Workerd with local D1, and checks policy and receipt
+handling in Node. Tests cover production and development attestations,
 receipt signatures and freshness, distinct signing and receipt identities,
 certificate dates, Apple assertion flags, app upgrades, challenge binding, scope,
 atomic counters, concurrent enrollment, verifier and D1 outages, and retries.

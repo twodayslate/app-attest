@@ -1,8 +1,8 @@
 import { createHash, timingSafeEqual } from "node:crypto";
-import { readConfig } from "./config";
-import { attest, assertRequest, bindsChallenge, decodeBase64 } from "./apple";
-import { AuthStore } from "./store";
-import { InvalidProof } from "./proof.ts";
+import { readConfig } from "./config.js";
+import { attest, assertRequest, textBindsChallenge, decodeBase64 } from "./apple.js";
+import { AuthStore } from "./store.js";
+import { InvalidProof } from "./proof.js";
 import type { AppRegistration, Env, Failure, VerificationCode } from "./types";
 
 function json(value: object, status = 200): Response {
@@ -32,6 +32,29 @@ function accepted(key: Awaited<ReturnType<AuthStore["key"]>>, app: AppRegistrati
     (!app.macOSAppIds?.includes(key.apple_app_id) || key.mac_policy_verified === 1);
 }
 
+const maxRequestChars = 128_000;
+const maxPayloadLength = 64_000;
+
+function readPayload(body: Record<string, unknown>, challenge: string) {
+  if (body.payloadBase64 === undefined) {
+    if (typeof body.payload !== "string" || body.payload.length > maxPayloadLength) throw new Error("Invalid payload");
+    return { bytes: Buffer.from(body.payload, "utf8"), text: body.payload };
+  }
+  if (body.payload !== undefined || typeof body.payloadBase64 !== "string") throw new Error("Invalid payload");
+
+  // The JSON limit bounds the encoded transport. Apply the payload limit to
+  // decoded bytes for binary data, or to UTF-16 code units for either text transport.
+  const bytes = decodeBase64(body.payloadBase64, maxRequestChars);
+  const prefix = Buffer.from(challenge);
+  if (prefix.length && bytes.subarray(0, prefix.length).equals(prefix)) {
+    if (bytes.length > maxPayloadLength) throw new Error("Invalid binary payload");
+    return { bytes, text: null };
+  }
+  const text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);
+  if (text.length > maxPayloadLength) throw new Error("Invalid text payload");
+  return { bytes, text };
+}
+
 async function handle(request: Request, env: Env): Promise<Response> {
   const operation = new URL(request.url).pathname;
   if (request.method !== "POST" || !["/v1/challenge", "/v1/attest", "/v1/verify", "/v1/key", "/v1/health"].includes(operation)) {
@@ -54,7 +77,7 @@ async function handle(request: Request, env: Env): Promise<Response> {
   let body: Record<string, unknown>;
   try {
     const text = await request.text();
-    if (text.length > 128_000) return failure("invalid_request", 413);
+    if (text.length > maxRequestChars) return failure("invalid_request", 413);
     body = JSON.parse(text);
     if (!body || typeof body !== "object" || Array.isArray(body) || typeof body.appId !== "string" ||
       typeof body.audience !== "string") throw new Error("Invalid request");
@@ -112,25 +135,18 @@ async function handle(request: Request, env: Env): Promise<Response> {
   }
 
   if (!key || !accepted(key, app)) return failure("unknown_key");
-  let payload: Buffer;
-  try {
-    if (body.payloadBase64 !== undefined) {
-      if (body.payload !== undefined || typeof body.payloadBase64 !== "string") throw new Error("Invalid payload");
-      payload = decodeBase64(body.payloadBase64);
-    } else {
-      if (typeof body.payload !== "string" || body.payload.length > 64_000) throw new Error("Invalid payload");
-      payload = Buffer.from(body.payload, "utf8");
-    }
-  } catch { return failure("invalid_assertion", 400); }
+  let payload;
+  try { payload = readPayload(body, body.challenge); }
+  catch { return failure("invalid_assertion", 400); }
   if (typeof body.assertion !== "string") {
     return failure("invalid_assertion", 400);
   }
   if (!await store.consume(body.challenge, appId, audience, keyId as string, "assertion")) return failure("invalid_challenge");
   let counter;
   try {
-    const clientData = typeof body.payload === "string" ? body.payload : payload;
-    if (!bindsChallenge(clientData, appId, body.challenge)) return failure("invalid_assertion");
-    counter = assertRequest(app, key, body.assertion, payload);
+    // readPayload has already matched the challenge prefix for binary data.
+    if (payload.text !== null && !textBindsChallenge(payload.text, appId, body.challenge)) return failure("invalid_assertion");
+    counter = assertRequest(app, key, body.assertion, payload.bytes);
   } catch { return failure("invalid_assertion"); }
   if (!Number.isSafeInteger(counter) || counter <= key.sign_count || !await store.advance(appId, keyId as string, counter)) {
     return failure("invalid_counter");

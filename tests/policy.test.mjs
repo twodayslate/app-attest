@@ -3,10 +3,10 @@ import { test } from "node:test";
 import { decode, encode } from "cbor2";
 import { Constructed, OctetString, Sequence } from "asn1js";
 import { createHash } from "node:crypto";
-import { assertRequest } from "../src/apple.ts";
-import { InvalidProof } from "../src/proof.ts";
-import { allowedExtensions, assertionExtensions, verifyMacPolicy } from "../src/policy.ts";
-import { verifyReceipt } from "../src/receipt.ts";
+import { assertRequest } from "../.wrangler/test-modules/src/apple.js";
+import { InvalidProof } from "../.wrangler/test-modules/src/proof.js";
+import { allowedExtensions, assertionExtensions, verifyMacPolicy } from "../.wrangler/test-modules/src/policy.js";
+import { verifyReceipt } from "../.wrangler/test-modules/src/receipt.js";
 import assertionFixture from "./fixtures/apple-assertion.json" with { type: "json" };
 import fixture from "./fixtures/apple-attestation-production.json" with { type: "json" };
 

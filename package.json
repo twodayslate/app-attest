@@ -13,7 +13,7 @@
     "deploy": "wrangler deploy --env production",
     "build": "wrangler deploy --dry-run --env '' --outdir .wrangler/test-build",
     "typecheck": "tsc --noEmit",
-    "test": "npm run build && node --test tests/*.test.mjs"
+    "test": "npm run build && tsc -p tests/tsconfig.json && node --test tests/*.test.mjs"
   },
   "dependencies": {
     "asn1js": "4.1.0",

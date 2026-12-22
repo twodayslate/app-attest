@@ -1,6 +1,6 @@
 import { decode } from "cbor2";
 import { fromBER, OctetString, Sequence, Constructed } from "asn1js";
-import { InvalidProof } from "./proof.ts";
+import { InvalidProof } from "./proof.js";
 import type { ExtensionPolicy } from "./types";
 
 export const cborOptions = { rejectDuplicateKeys: true, maxDepth: 16 };

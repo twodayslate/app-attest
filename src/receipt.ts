@@ -1,6 +1,6 @@
 import { fromBER, Integer, OctetString, Sequence, Set as ASNSet } from "asn1js";
 import { AsnError, Certificate, ContentInfo, getCrypto, type ICryptoEngine, SignedData, SignedDataVerifyError } from "pkijs";
-import { InvalidProof } from "./proof.ts";
+import { InvalidProof } from "./proof.js";
 
 // Apple Root CA - G3, retrieved from https://www.apple.com/certificateauthority/AppleRootCA-G3.cer
 // SHA-256 63343abfb89a6a03ebb57e9b3f5fa7be7c4f5c756f3017b3a8c488c3653e9179.
