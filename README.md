@@ -100,10 +100,21 @@ refreshes are outside this service. See [Apple's receipt verification guide](htt
 1. Run `npm ci`.
 2. Create a dedicated D1 database with `npx wrangler d1 create app_attest` and
    replace the production database ID in `wrangler.toml`.
-3. Set production `APP_ATTEST_APPS` and, optionally, `APP_ATTEST_DEVELOPER_KEYS`
-   using `npx wrangler secret put NAME --env production` (enter JSON at the prompt).
-4. Apply `npx wrangler d1 migrations apply app_attest --remote --env production`.
-5. Run `npm run deploy`. Deploy callers after this Worker exists.
+3. Configure production `APP_ATTEST_APPS` in `wrangler.toml`. The production
+   registry includes Chain of Custody (`C6L3992RFB.com.twodayslate.coc`) for the
+   `gateway` and `apnw` audiences. Development attestations remain disabled.
+   Optional `APP_ATTEST_DEVELOPER_KEYS` belong in a Worker secret, set with
+   `npx wrangler secret put APP_ATTEST_DEVELOPER_KEYS --env production`.
+4. Run `npm run deploy`; it applies production D1 migrations before uploading.
+   Deploy callers after this Worker exists.
+
+Cloudflare Workers Builds owns automatic production deployment. Connect
+`twodayslate/app-attest` to Worker `app-attest` with production branch `main`,
+root `/`, build command `npm run typecheck && npm test`, and deploy command
+`npm run deploy`. Disable Preview builds so branches cannot deploy with the
+production database. Use Node 24 or later and a build token with Workers
+deployment and D1 edit permissions. GitHub Actions runs validation only; no
+Cloudflare credentials need to be stored in GitHub for this repository.
 
 Apply migrations through `0003_verified_receipts.sql` before sending traffic.
 Existing keys keep their counters. The migration leaves historical evidence

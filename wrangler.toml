@@ -16,9 +16,11 @@ name = "app-attest"
 workers_dev = false
 preview_urls = false
 
+[env.production.vars]
+APP_ATTEST_APPS = '{"chain_of_custody":{"appleAppIds":["C6L3992RFB.com.twodayslate.coc"],"audiences":["gateway","apnw"]}}'
+
 [[env.production.d1_databases]]
 binding = "DB"
 database_name = "app_attest"
-# Replace with the ID returned by `wrangler d1 create app_attest` before deploying.
-database_id = "xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx"
+database_id = "b93563d4-665e-4e91-b396-163cfc40926c"
 migrations_dir = "migrations"
