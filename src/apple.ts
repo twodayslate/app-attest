@@ -2,15 +2,16 @@ import { createHash, X509Certificate } from "node:crypto";
 import { decode } from "cbor2";
 import { Certificate } from "pkijs";
 import { verifyAttestation, verifyAssertion } from "node-app-attest";
-import { allowedExtensions, assertionExtensions, cborOptions, verifyMacPolicy } from "./policy";
-import { verifyReceipt } from "./receipt";
+import { allowedExtensions, assertionExtensions, cborOptions, verifyMacPolicy } from "./policy.ts";
+import { verifyReceipt } from "./receipt.ts";
+import { InvalidProof } from "./proof.ts";
 import type { AppRegistration } from "./types";
 import type { AttestedKey } from "./store";
 
 export function decodeBase64(value: string): Buffer {
-  if (!value || value.length > 48_000 || !/^[A-Za-z0-9+/]+={0,2}$/.test(value)) throw new Error("Invalid base64");
+  if (!value || value.length > 48_000 || !/^[A-Za-z0-9+/]+={0,2}$/.test(value)) throw new InvalidProof("Invalid base64");
   const bytes = Buffer.from(value, "base64");
-  if (bytes.toString("base64") !== value) throw new Error("Invalid base64");
+  if (bytes.toString("base64") !== value) throw new InvalidProof("Invalid base64");
   return bytes;
 }
 
@@ -22,38 +23,69 @@ function identity(appleAppId: string) {
 function verifyCertificates(chain: Uint8Array[], now: number, requireMacPolicy: boolean): boolean {
   // node-app-attest pins the App Attestation Root and verifies both signatures.
   const [leaf, issuer] = chain.map((der) => new X509Certificate(der));
-  if (leaf.ca || !issuer.ca || leaf.issuer !== issuer.subject) throw new Error("Invalid certificate order");
+  if (leaf.ca || !issuer.ca || leaf.issuer !== issuer.subject) throw new InvalidProof("Invalid certificate order");
   for (const cert of [leaf, issuer]) {
-    if (!(Date.parse(cert.validFrom) <= now && now <= Date.parse(cert.validTo))) throw new Error("Certificate out of date");
+    if (!(Date.parse(cert.validFrom) <= now && now <= Date.parse(cert.validTo))) throw new InvalidProof("Certificate out of date");
   }
 
   // iOS certificates can carry the same OID with a different platform policy.
   // Select the macOS requirement using the server registration, never a client flag.
   if (!requireMacPolicy) return false;
   const policies = Certificate.fromBER(leaf.raw).extensions?.filter((item) => item.extnID === "1.2.840.113635.100.8.6") ?? [];
-  if (policies.length !== 1) throw new Error("Missing or duplicate macOS key policy");
+  if (policies.length !== 1) throw new InvalidProof("Missing or duplicate macOS key policy");
   verifyMacPolicy(policies[0].extnValue.getValue());
   return true;
 }
 
+// node-app-attest 2.2.0 reports proof failures as plain Errors. Keep the
+// adapter narrow so an unfamiliar runtime or library error remains retryable.
+const rejectedAttestations = new Set([
+  "invalid attestation", "number of decoded attestations is not 1", "invalid certificate",
+  "no sub CA certificate found", "no client CA certificate found",
+  "sub CA certificate is not signed by Apple App Attestation Root CA",
+  "client CA certificate is not signed by Apple App Attestation CA 1",
+  "nonce does not match", "keyId does not match", "appId does not match",
+  "signCount is not 0", "aaguid is not valid", "development environment is not allowed",
+  "credentialId does not match", "invalid authenticator data", "invalid authenticator extensions",
+  "authenticator extensions are required", "invalid apple_validation_category_01 extension",
+  "invalid apple_bundle_version_01 extension", "validation category is not allowed",
+  "bundle version is not allowed",
+]);
+
+function verifyCredential(params: Parameters<typeof verifyAttestation>[0]) {
+  try {
+    return verifyAttestation(params);
+  } catch (error) {
+    if (error instanceof Error && rejectedAttestations.has(error.message)) {
+      throw new InvalidProof(error.message, { cause: error });
+    }
+    throw error;
+  }
+}
+
 export async function attest(app: AppRegistration, keyId: string, challenge: string, attestation: string) {
   const bytes = decodeBase64(attestation);
-  const { authData, attStmt } = decode<{ authData: Uint8Array; attStmt: { x5c: Uint8Array[] } }>(bytes, cborOptions);
-  if (!(authData instanceof Uint8Array) || !(authData[32] & 0x40)) throw new Error("Missing credential data");
+  let decoded: { authData: Uint8Array; attStmt: { x5c: Uint8Array[] } };
+  try { decoded = decode(bytes, cborOptions); }
+  catch (cause) { throw new InvalidProof("Invalid attestation CBOR", { cause }); }
+  if (!(decoded?.authData instanceof Uint8Array) || decoded.authData.length < 55 || !(decoded.authData[32] & 0x40) ||
+      !Array.isArray(decoded.attStmt?.x5c)) throw new InvalidProof("Missing credential data");
+  const { authData, attStmt } = decoded;
   // Use RP ID only to select a candidate. The verifier authenticates it below.
   const appleAppId = app.appleAppIds.find((id) => createHash("sha256").update(id).digest().equals(authData.subarray(0, 32)));
-  if (!appleAppId) throw new Error("Unknown Apple identity");
-  const result = verifyAttestation({
+  if (!appleAppId) throw new InvalidProof("Unknown Apple identity");
+  const result = verifyCredential({
     attestation: bytes, keyId, challenge, ...identity(appleAppId),
     allowDevelopmentEnvironment: app.allowDevelopmentEnvironment === true,
     authenticatorExtensions: app.authenticatorExtensions,
   });
-  if (!allowedExtensions(result, app.authenticatorExtensions, result.environment)) throw new Error("Disallowed app build");
+  if (!allowedExtensions(result, app.authenticatorExtensions, result.environment)) throw new InvalidProof("Disallowed app build");
   const now = Date.now();
   const macPolicyVerified = verifyCertificates(attStmt.x5c, now, app.macOSAppIds?.includes(appleAppId) === true);
   const clientDataHash = createHash("sha256").update(challenge).digest();
   await verifyReceipt(result.receipt, {
-    appleAppId, leaf: attStmt.x5c[0], clientDataHash, environment: result.environment, now,
+    appleAppId, receiptAppIds: app.receiptAppIds, leaf: attStmt.x5c[0],
+    clientDataHash, environment: result.environment, now,
   });
   return { ...result, appleAppId, macPolicyVerified, clientDataHash: clientDataHash.toString("base64") };
 }
@@ -84,7 +116,7 @@ export function assertRequest(app: AppRegistration, key: AttestedKey, assertion:
     ...identity(key.apple_app_id), signCount: key.sign_count,
   });
   if (!allowedExtensions(assertionExtensions(authenticatorData), app.authenticatorExtensions, key.environment)) {
-    throw new Error("Disallowed app build");
+    throw new InvalidProof("Disallowed app build");
   }
   return result.signCount;
 }

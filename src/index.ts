@@ -1,8 +1,8 @@
 import { createHash, timingSafeEqual } from "node:crypto";
 import { readConfig } from "./config";
 import { attest, assertRequest, bindsChallenge, decodeBase64 } from "./apple";
-import { allowedExtensions } from "./policy";
 import { AuthStore } from "./store";
+import { InvalidProof } from "./proof.ts";
 import type { AppRegistration, Env, Failure, VerificationCode } from "./types";
 
 function json(value: object, status = 200): Response {
@@ -24,13 +24,12 @@ function validDeveloperKey(value: string, keys: string[]): boolean {
   return valid;
 }
 
+// The key survives app updates. Build policy applies to the signed proof in
+// attest() or assertRequest(), never to the build recorded when the key enrolled.
 function accepted(key: Awaited<ReturnType<AuthStore["key"]>>, app: AppRegistration): boolean {
   return key !== null && app.appleAppIds.includes(key.apple_app_id) &&
     (key.environment === "production" || app.allowDevelopmentEnvironment === true) &&
-    (!app.macOSAppIds?.includes(key.apple_app_id) || key.mac_policy_verified === 1) &&
-    allowedExtensions({
-      validationCategory: key.validation_category ?? undefined, bundleVersion: key.bundle_version ?? undefined,
-    }, app.authenticatorExtensions, key.environment);
+    (!app.macOSAppIds?.includes(key.apple_app_id) || key.mac_policy_verified === 1);
 }
 
 async function handle(request: Request, env: Env): Promise<Response> {
@@ -103,8 +102,8 @@ async function handle(request: Request, env: Env): Promise<Response> {
     if (!await store.canEnroll(body.challenge, appId, audience, keyId as string)) return failure("invalid_challenge");
     let verified;
     try { verified = await attest(app, keyId as string, body.challenge, body.attestation); }
-    catch {
-      // Definitive proof failures are single use. Storage errors propagate as 503.
+    catch (error) {
+      if (!(error instanceof InvalidProof)) throw error;
       const consumed = await store.consume(body.challenge, appId, audience, keyId as string, "attestation");
       return failure(consumed ? "invalid_attestation" : "invalid_challenge");
     }

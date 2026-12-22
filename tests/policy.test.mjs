@@ -3,9 +3,28 @@ import { test } from "node:test";
 import { decode, encode } from "cbor2";
 import { Constructed, OctetString, Sequence } from "asn1js";
 import { createHash } from "node:crypto";
+import { assertRequest } from "../src/apple.ts";
+import { InvalidProof } from "../src/proof.ts";
 import { allowedExtensions, assertionExtensions, verifyMacPolicy } from "../src/policy.ts";
 import { verifyReceipt } from "../src/receipt.ts";
+import assertionFixture from "./fixtures/apple-assertion.json" with { type: "json" };
 import fixture from "./fixtures/apple-attestation-production.json" with { type: "json" };
+
+test("Apple's signed 37-byte assertion can set AT without credential data", () => {
+  const { assertion, payload, publicKey } = assertionFixture;
+  const appleAppId = "V8H6LQ9448.io.uebelacker.AppAttestExample";
+  const key = { apple_app_id: appleAppId, public_key: publicKey, sign_count: 0, environment: "production" };
+  assert.equal(assertRequest({ appleAppIds: [appleAppId] }, key, assertion, Buffer.from(payload)), 1);
+  const { authenticatorData } = decode(Buffer.from(assertion, "base64"));
+  assert.equal(authenticatorData.length, 37);
+  assert.equal(authenticatorData[32], 0x40);
+  assert.deepEqual(assertionExtensions(authenticatorData), {});
+  assert.deepEqual(assertionExtensions(Buffer.alloc(37)), {});
+  assert.throws(() => assertionExtensions(authenticatorData.subarray(0, 36)));
+  const missingMap = Buffer.from(authenticatorData);
+  missingMap[32] |= 0x80;
+  assert.throws(() => assertionExtensions(missingMap));
+});
 
 test("distribution and version policies apply to both property encodings and legacy clients", () => {
   const policy = { allowedValidationCategories: [4], allowedBundleVersions: ["12", "13"] };
@@ -42,8 +61,14 @@ test("Apple CMS verification checks the signed receipt, identity, challenge, key
     environment: "production", now: Date.parse("2024-02-07T21:08:56.308Z"),
   };
   await verifyReceipt(receipt, context);
+  const signingId = "PREFIX1234.com.example.mac-signer";
+  await verifyReceipt(receipt, {
+    ...context, appleAppId: signingId, receiptAppIds: { [signingId]: context.appleAppId },
+  });
   await verifyReceipt(receipt, { ...context, now: context.now + 300_000 });
   for (const change of [
+    { appleAppId: signingId, receiptAppIds: { "OTHER.com.app": context.appleAppId } },
+    { receiptAppIds: { [context.appleAppId]: "OTHER.com.app" } },
     { appleAppId: "TEAM.com.example.app" }, { leaf: attStmt.x5c[1] }, { clientDataHash: Buffer.alloc(32) },
     { environment: "development" }, { now: context.now - 1 }, { now: context.now + 300_001 },
   ]) await assert.rejects(verifyReceipt(receipt, { ...context, ...change }), /does not match/);
@@ -51,5 +76,5 @@ test("Apple CMS verification checks the signed receipt, identity, challenge, key
   const index = damaged.indexOf(Buffer.from("ATTEST"));
   assert.ok(index > 0);
   damaged[index] ^= 1;
-  await assert.rejects(verifyReceipt(damaged, context), /signature/i);
+  await assert.rejects(verifyReceipt(damaged, context), InvalidProof);
 });

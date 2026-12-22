@@ -9,6 +9,8 @@ export interface AppRegistration {
   appleAppIds: string[];
   /** Subset of appleAppIds using native macOS signing identifiers. */
   macOSAppIds?: string[];
+  /** Expected receipt App ID (team ID + bundle ID) keyed by the full RP identity. */
+  receiptAppIds?: Record<string, string>;
   authenticatorExtensions?: ExtensionPolicy;
   audiences: string[];
   allowDevelopmentEnvironment?: boolean;

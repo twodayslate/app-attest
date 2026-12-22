@@ -53,13 +53,22 @@ identities for platforms that require different policies. The server requires
 Apple's SIP and Full Security ACL for each listed Mac identity. An iOS
 certificate can also contain the ACL extension, with a different value.
 
-This example requires both Apple build properties.
+The receipt identifies the app by team ID and bundle ID. If that differs from
+the registered identity, add a `receiptAppIds` entry keyed by the full registered
+identity. The Worker checks the receipt against that exact value. Unmapped
+identities use their registered value. The mapping only affects receipt checks.
+
+This example uses a separate Mac signing identifier and requires both Apple
+build properties.
 
 ```json
 {
   "app-one": {
     "appleAppIds": ["TEAM123456.com.example.one", "TEAM123456.com.example.one.mac"],
     "macOSAppIds": ["TEAM123456.com.example.one.mac"],
+    "receiptAppIds": {
+      "TEAM123456.com.example.one.mac": "TEAM123456.com.example.one"
+    },
     "audiences": ["gateway", "apnw"],
     "authenticatorExtensions": {
       "required": true,
@@ -74,9 +83,11 @@ The default accepts older clients without the optional extensions. When present,
 a version must be nonempty and a distribution category must be TestFlight (2),
 App Store (4), enterprise/ad hoc (5) or Developer ID (6). Development attestations
 also allow a development signature (3). A configured list replaces the default
-and requires its field. `required` requires both. These checks apply to enrollment,
-stored enrollment metadata and each signed assertion. Include supported older
-builds during rollout. Tightening a policy can require clients to re-enroll.
+and requires its field. `required` requires both. The Worker checks the build at
+enrollment and on each signed assertion. It keeps the enrollment build as
+historical evidence. After an update, an allowed build can use the existing key
+and counter even if the original build has left the allowlist. Keep older builds
+on the list for as long as they should be able to send requests.
 
 The Worker verifies the credential chain and validity dates, then independently
 checks the signed CMS receipt against Apple's G3 root, the attested certificate,
@@ -239,6 +250,8 @@ not contact this Worker. Developer credentials do not prove device authenticity.
 Keep the key ID, original audience, challenge and attestation together until
 enrollment is confirmed. D1 commits the registration, evidence, verified receipt
 and challenge consumption together. A failed write rolls back all four.
+Unexpected verifier errors return HTTP 503 and leave the challenge available
+for retry until it expires.
 
 1. After a timeout or 503, request a challenge for the same app and key. If
    `registered` is true, get an assertion challenge and proceed with that key.
@@ -261,8 +274,9 @@ npm test
 
 Tests run the bundled Worker in Workerd with local D1, plus focused policy
 and receipt tests in Node. They cover production and development attestations,
-receipt signatures and freshness, certificate dates, challenge binding, scope,
-atomic counters, concurrent enrollment, D1 failures, retries and configuration.
+receipt signatures and freshness, distinct signing and receipt identities,
+certificate dates, Apple assertion flags, app upgrades, challenge binding, scope,
+atomic counters, concurrent enrollment, verifier and D1 outages, and retries.
 Live enrollment still requires a signed host app with the App Attest capability
 on a supported physical Apple device.
 

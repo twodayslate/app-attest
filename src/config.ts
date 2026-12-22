@@ -29,11 +29,21 @@ function validPolicy(value: unknown): boolean {
     (versions === undefined || strings(versions));
 }
 
+function validAppleId(value: unknown): value is string {
+  return typeof value === "string" && /^[a-zA-Z0-9]+\.[a-zA-Z0-9._-]+$/.test(value);
+}
+
+function validReceiptAppIds(value: unknown, registered: string[]): boolean {
+  return object(value) && Object.entries(value).every(([rpId, receiptId]) =>
+    registered.includes(rpId) && validAppleId(receiptId));
+}
+
 export function readConfig(env: Env): Config {
   const apps = parse(env.APP_ATTEST_APPS);
   for (const [id, app] of Object.entries(apps)) {
     if (!/^[a-zA-Z0-9._-]+$/.test(id) || !object(app) || !strings(app.appleAppIds) ||
-      !app.appleAppIds.every((value) => /^[a-zA-Z0-9]+\.[a-zA-Z0-9._-]+$/.test(value)) ||
+      !app.appleAppIds.every(validAppleId) ||
+      (app.receiptAppIds !== undefined && !validReceiptAppIds(app.receiptAppIds, app.appleAppIds)) ||
       (app.macOSAppIds !== undefined && (!strings(app.macOSAppIds) ||
         !app.macOSAppIds.every((value) => (app.appleAppIds as string[]).includes(value)))) ||
       (app.authenticatorExtensions !== undefined && !validPolicy(app.authenticatorExtensions)) ||

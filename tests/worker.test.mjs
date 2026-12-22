@@ -14,10 +14,11 @@ const keyId = Buffer.alloc(32, 1).toString("base64");
 
 const fixtureTime = Date.parse("2024-02-07T21:09:00Z");
 
-async function withWorker(run, bindings = {}, now, migrations) {
+async function withWorker(run, bindings = {}, now, setup = "", migrations) {
   const bundle = await readFile(".wrangler/test-build/index.js", "utf8");
   // Historical fixtures require the issuance clock. This shim exists only in this test isolate.
-  const script = now === undefined ? bundle : `Date.now = () => ${now};\n${bundle}`;
+  const clock = now === undefined ? "" : `Date.now = () => ${now};`;
+  const script = [clock, setup, bundle].join("\n");
   const mf = new Miniflare(convertV4MiniflareOptions({
     script, modules: true,
     compatibilityDate: "2026-12-01", compatibilityFlags: ["nodejs_compat"],
@@ -105,6 +106,8 @@ async function seedEnrollment(db, time, name = "production") {
 test("invalid macOS identities and malformed extension policies fail configuration", async () => {
   for (const options of [
     { macOSAppIds: ["OTHER.example.mac"] },
+    { receiptAppIds: { "UNKNOWN.com.app": fixtureAppId } },
+    { receiptAppIds: { [fixtureAppId]: "malformed" } },
     { authenticatorExtensions: { allowedValidationCategories: [0] } },
     { authenticatorExtensions: { allowedBundleVersions: [] } },
     { authenticatorExtensions: { required: "true" } },
@@ -142,6 +145,46 @@ test("verified Apple enrollment stores the receipt and preserves counters on re-
   }, fixtureBindings(), fixtureTime);
 });
 
+test("an unexpected receipt verifier error leaves the same enrollment proof retryable", async () => {
+  // Fail first on the certificate chain (ASN.1 SEQUENCE), then the CMS
+  // signed attributes (SET). The third attempt runs without an outage.
+  const outage = `
+    const originalVerify = crypto.subtle.verify.bind(crypto.subtle);
+    const outageStages = [0x30, 0x31];
+    crypto.subtle.verify = async (algorithm, key, signature, data) => {
+      const bytes = new Uint8Array(data);
+      if (outageStages.length && bytes[0] === outageStages[0]) {
+        outageStages.shift();
+        throw new Error("Temporary WebCrypto outage");
+      }
+      return originalVerify(algorithm, key, signature, data);
+    };
+  `;
+  await withWorker(async (mf, db) => {
+    const proof = await seedEnrollment(db, fixtureTime);
+    for (const stage of ["certificate chain", "signed attributes"]) {
+      const failed = await post(mf, "attest", proof);
+      assert.equal(failed.status, 503, stage);
+      assert.equal(await code(failed), "verification_unavailable");
+      assert.equal(await db.prepare("SELECT * FROM app_attest_keys").first(), null);
+      assert.equal(await db.prepare("SELECT * FROM app_attest_evidence").first(), null);
+      assert.equal((await db.prepare("SELECT challenge FROM app_attest_challenges").first()).challenge, proof.challenge);
+    }
+    assert.equal((await post(mf, "attest", proof)).status, 200);
+    assert.equal(await code(await post(mf, "attest", proof)), "invalid_challenge");
+  }, fixtureBindings(), fixtureTime, outage);
+});
+
+test("a definitive credential rejection consumes the enrollment challenge", async () => {
+  await withWorker(async (mf, db) => {
+    const proof = await seedEnrollment(db, fixtureTime);
+    const { challenge } = await (await post(mf, "challenge", { keyId: proof.keyId, purpose: "attestation" })).json();
+    const mismatched = { ...proof, challenge };
+    assert.equal(await code(await post(mf, "attest", mismatched)), "invalid_attestation");
+    assert.equal(await code(await post(mf, "attest", mismatched)), "invalid_challenge");
+  }, fixtureBindings(), fixtureTime);
+});
+
 test("enrollment rolls back on D1 failures and the identical proof can be retried", async () => {
   await withWorker(async (mf, db) => {
     const proof = await seedEnrollment(db, fixtureTime);
@@ -170,12 +213,14 @@ test("enrollment rejects out-of-window certificates, stale receipts and missing 
     [Date.now(), {}],
     [fixtureTime + 300_000, {}],
     [fixtureTime, { macOSAppIds: [fixtureAppId] }],
+    [fixtureTime, { receiptAppIds: { [fixtureAppId]: "OTHER.com.app" } }],
     [fixtureTime, { authenticatorExtensions: { required: true } }],
     [fixtureTime, { authenticatorExtensions: { allowedBundleVersions: ["10"] } }],
   ]) {
     await withWorker(async (mf, db) => {
       const proof = await seedEnrollment(db, now);
       assert.equal(await code(await post(mf, "attest", proof)), "invalid_attestation");
+      assert.equal(await code(await post(mf, "attest", proof)), "invalid_challenge");
       assert.equal(await db.prepare("SELECT * FROM app_attest_keys").first(), null);
       assert.equal(await db.prepare("SELECT * FROM app_attest_evidence").first(), null);
     }, fixtureBindings(options), now);
@@ -193,7 +238,7 @@ test("Apple sandbox receipts enroll only with development enabled", async () => 
   }
 });
 
-test("assertions verify exact payload bytes and use atomic counters shared across audiences", async () => {
+async function withSigningKey(run, bindings = {}) {
   const { publicKey, privateKey } = generateKeyPairSync("ec", { namedCurve: "prime256v1" });
   const sha256 = (bytes) => createHash("sha256").update(bytes).digest();
   await withWorker(async (mf, db) => {
@@ -207,6 +252,7 @@ test("assertions verify exact payload bytes and use atomic counters shared acros
         `test-v1\none\n${challenge}\nPOST\n/hello\n🌍`;
       const authenticatorData = Buffer.concat([sha256(apps.one.appleAppIds[0]), Buffer.alloc(5),
         extensions ? encode(extensions) : Buffer.alloc(0)]);
+      authenticatorData[32] = 0x40;
       authenticatorData.writeUInt32BE(counter, 33);
       const nonce = sha256(Buffer.concat([authenticatorData, sha256(payload)]));
       const assertion = Buffer.from(encode({
@@ -215,6 +261,35 @@ test("assertions verify exact payload bytes and use atomic counters shared acros
       const signed = Buffer.isBuffer(payload) ? { payloadBase64: payload.toString("base64") } : { payload };
       return { challenge, ...signed, assertion, audience };
     }
+    await run(mf, db, proof);
+  }, bindings);
+}
+
+test("an updated app can use its enrolled key while stale and missing builds are rejected", async () => {
+  await withSigningKey(async (mf, db, proof) => {
+    await db.prepare(`INSERT INTO app_attest_evidence
+      (app_id, key_id, attestation, client_data_hash, attested_at, validation_category, bundle_version)
+      VALUES ('one', ?1, 'historic', 'historic', ?2, 4, '41')`).bind(keyId, Date.now()).run();
+    await db.prepare("UPDATE app_attest_keys SET sign_count = 17").run();
+    const status = await post(mf, "challenge", { purpose: "assertion" });
+    assert.equal((await status.json()).registered, true);
+    for (const evidence of [undefined, { validationCategory: 4, bundleVersion: "41" }]) {
+      const stale = await proof(18, "gateway", evidence);
+      assert.equal(await code(await post(mf, "verify", stale)), "invalid_assertion");
+    }
+    assert.equal((await db.prepare("SELECT sign_count FROM app_attest_keys").first()).sign_count, 17);
+    const current = await proof(19, "gateway", { validationCategory: 4, bundleVersion: "42" });
+    assert.equal((await post(mf, "verify", current)).status, 200);
+    const key = await db.prepare(`SELECT sign_count, bundle_version FROM app_attest_keys
+      JOIN app_attest_evidence USING (app_id, key_id)`).first();
+    assert.deepEqual(key, { sign_count: 19, bundle_version: "41" });
+  }, fixtureBindings({
+    authenticatorExtensions: { required: true, allowedValidationCategories: [4], allowedBundleVersions: ["42"] },
+  }));
+});
+
+test("assertions verify exact payload bytes and use atomic counters shared across audiences", async () => {
+  await withSigningKey(async (mf, db, proof) => {
     const original = await proof(1);
     assert.equal((await post(mf, "verify", original)).status, 200);
     assert.equal(await code(await post(mf, "verify", original)), "invalid_challenge");
@@ -258,7 +333,7 @@ test("private health checks require valid configuration and the complete databas
       const response = await post(mf, "health", {});
       assert.equal(response.status, 503);
       assert.equal(await code(response), "verification_unavailable");
-    }, {}, undefined, migrations);
+    }, {}, undefined, "", migrations);
   }
 });
 

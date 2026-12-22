@@ -14,8 +14,6 @@ export interface AttestedKey {
   environment: "production" | "development";
   sign_count: number;
   mac_policy_verified: number | null;
-  validation_category: number | null;
-  bundle_version: string | null;
 }
 
 export class AuthStore {
@@ -40,7 +38,7 @@ export class AuthStore {
   }
 
   key(appId: string, keyId: string): Promise<AttestedKey | null> {
-    return this.db.prepare(`SELECT k.*, e.mac_policy_verified, e.validation_category, e.bundle_version
+    return this.db.prepare(`SELECT k.*, e.mac_policy_verified
       FROM app_attest_keys k LEFT JOIN app_attest_evidence e USING (app_id, key_id)
       WHERE k.app_id = ?1 AND k.key_id = ?2`)
       .bind(appId, keyId).first<AttestedKey>();
