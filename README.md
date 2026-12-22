@@ -225,11 +225,17 @@ Attestation and assertion blobs each have a separate limit of 48,000 base64
 characters. All base64 fields use canonical encoding.
 
 Failures are `{ok:false, code}` with HTTP 400 for malformed input, 401 for failed
-authentication, 413 for oversized input, and 503 for configuration/storage/service
+authentication, 403 for an excluded build, 413 for oversized input, and 503 for configuration/storage/service
 failures. Examples include `unknown_app`, `audience_not_allowed`, `unknown_key`,
 `invalid_challenge`, `invalid_attestation`, `invalid_assertion`,
 `invalid_developer_key`, and `invalid_counter`. Any non-success must remain a
 failure in an enforced caller; never interpret a 503 as verified identity.
+
+Only a verified enrollment can return HTTP 403 `build_not_allowed`. This means
+the signed build claims failed policy, including when a required claim was
+absent. Forward this status and code unchanged. Attestation challenges also
+return `buildPolicyId`, an opaque revision shared across audiences. Pass it
+through to clients so they can detect policy changes. It grants no access.
 
 ## State and rollout
 
@@ -266,6 +272,9 @@ for retry until it expires.
 3. An invalid proof consumes its challenge. After a definitive 401, recheck
    registration in case another submission committed. If still unregistered and
    the proof is invalid or expired, restart enrollment with a new key.
+4. A 403 `build_not_allowed` also consumes the challenge. Discard the proof
+   and remember the denial across launches. Check registration as usual, but
+   wait for the app, OS, or build policy to change before replacing the key.
 
 Do not retry a protected business operation automatically. Reconciliation here
 applies only to key enrollment.

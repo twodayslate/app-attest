@@ -1,6 +1,6 @@
 import XCTest
 import CryptoKit
-import AppAttest
+@testable import AppAttest
 
 @available(iOS 15, macOS 12, tvOS 15, watchOS 9, *)
 private actor Device: AppAttestService {
@@ -42,6 +42,12 @@ private actor Backend {
     var challengeIDs: [String: String] = [:]
     var enrollments: [String] = []
     var count = 0
+    var buildPolicyId: String?
+    var denyBuild = false
+    func setPolicy(_ id: String?, deny: Bool) {
+        buildPolicyId = id
+        denyBuild = deny
+    }
     var failBeforeEnrollment = false
     var loseEnrollmentResponse = false
     var rejectCommittedEnrollment = false
@@ -53,7 +59,8 @@ private actor Backend {
         let value = "\(audience)-\(count)"
         challenges[value] = "\(audience):\(keyId):\(purpose.rawValue)"
         challengeIDs[value] = "id-\(count)"
-        return AppAttestChallenge(challenge: value, registered: registered.contains(keyId), id: "id-\(count)")
+        return AppAttestChallenge(challenge: value, registered: registered.contains(keyId), id: "id-\(count)",
+                                  buildPolicyId: purpose == .attestation ? buildPolicyId : nil)
     }
     func attest(keyId: String, challenge: AppAttestChallenge, audience: String) throws {
         enrollments.append(audience)
@@ -61,6 +68,10 @@ private actor Backend {
         guard challenges[challenge.challenge] == "\(audience):\(keyId):attestation",
               challengeIDs[challenge.challenge] == challenge.id else {
             throw AppAttestError.server(status: 401, code: "invalid_challenge")
+        }
+        if denyBuild {
+            challenges[challenge.challenge] = nil
+            throw AppAttestError.server(status: 403, code: "build_not_allowed")
         }
         registered.insert(keyId)
         if rejectCommittedEnrollment { rejectCommittedEnrollment = false; throw AppAttestError.server(status: 401, code: "invalid_challenge") }
@@ -104,6 +115,52 @@ final class AppAttestIdentityTests: XCTestCase {
         try await identity.withAssertion(using: endpoint, failurePolicy: policy,
                                         payload: { Data("test-v1\n\($0)".utf8) },
                                         send: { try await backend.send($0) })
+    }
+
+    func testBuildDenialPersistsAcrossRelaunchAndAudiencesUntilPolicyChanges() async throws {
+        let device = Device(), store = MemoryStore(), backend = Backend()
+        await backend.setPolicy("a", deny: true)
+        for audience in ["gateway", "gateway", "apnw"] {
+            let identity = try AppAttestIdentity(appId: "one", scope: "prod", service: device, keyStore: store)
+            do {
+                _ = try await send(identity, endpoint(backend, audience), backend)
+                XCTFail("Rejected build sent a request")
+            } catch let error as AppAttestError {
+                XCTAssertEqual(error, .server(status: 403, code: "build_not_allowed"))
+            }
+        }
+        let saved = await store.keys.values.first
+        let record = try XCTUnwrap(saved)
+        XCTAssertNil(record.pendingAttestation)
+        XCTAssertNil(record.pendingChallenge)
+        XCTAssertEqual(record.rejectedPolicyId, "a")
+        let counts = await device.counts(), uploads = await backend.enrolledAudiences(), sends = await backend.sends()
+        XCTAssertEqual(counts, [1, 1, 0])
+        XCTAssertEqual(uploads, ["gateway"])
+        XCTAssertEqual(sends, 0)
+
+        let identity = try AppAttestIdentity(appId: "one", scope: "prod", service: device, keyStore: store)
+        await backend.setPolicy("b", deny: false)
+        _ = try await send(identity, endpoint(backend, "apnw"), backend)
+        let updated = await device.counts()
+        XCTAssertEqual(updated, [2, 2, 1])
+    }
+
+    func testBuildChangeRecoversEvenWithoutPolicyId() async throws {
+        let device = Device(), store = MemoryStore(), backend = Backend()
+        await backend.setPolicy(nil, deny: true)
+        let original = try AppAttestIdentity(appId: "one", scope: "prod", service: device, keyStore: store, build: "41")
+        for _ in 0..<2 {
+            let result = try await send(original, endpoint(backend, "gateway"), backend, policy: .allowUnauthenticated)
+            XCTAssertEqual(result, "unsigned")
+        }
+        let rejected = await device.counts()
+        XCTAssertEqual(rejected, [1, 1, 0])
+        await backend.setPolicy(nil, deny: false)
+        let updated = try AppAttestIdentity(appId: "one", scope: "prod", service: device, keyStore: store, build: "42")
+        _ = try await send(updated, endpoint(backend, "gateway"), backend)
+        let counts = await device.counts()
+        XCTAssertEqual(counts, [2, 2, 1])
     }
 
     func testOneEnrollmentAcrossGatewayAndAPNWWithDifferentChallenges() async throws {

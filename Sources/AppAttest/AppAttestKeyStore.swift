@@ -8,6 +8,9 @@ public struct AppAttestKey: Codable, Sendable {
     public var pendingChallenge: String?
     public var pendingChallengeId: String?
     public var pendingEndpointId: String?
+    public var pendingBuild: String?
+    public var rejectedBuild: String?
+    public var rejectedPolicyId: String?
 
     public init(keyId: String) { self.keyId = keyId }
 }

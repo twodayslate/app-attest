@@ -286,8 +286,7 @@ test("enrollment rejects out-of-window certificates, stale receipts and missing 
     [fixtureTime + 300_000, {}],
     [fixtureTime, { macOSAppIds: [fixtureAppId] }],
     [fixtureTime, { receiptAppIds: { [fixtureAppId]: "OTHER.com.app" } }],
-    [fixtureTime, { authenticatorExtensions: { required: true } }],
-    [fixtureTime, { authenticatorExtensions: { allowedBundleVersions: ["10"] } }],
+    [fixtureTime + 300_000, { authenticatorExtensions: { required: true } }],
   ]) {
     await withWorker(async (mf, db) => {
       const proof = await seedEnrollment(db, now);
@@ -297,6 +296,44 @@ test("enrollment rejects out-of-window certificates, stale receipts and missing 
       assert.equal(await db.prepare("SELECT * FROM app_attest_evidence").first(), null);
     }, fixtureBindings(options), now);
   }
+});
+
+test("only a verified enrollment can receive a build policy denial, and the challenge is consumed", async () => {
+  for (const authenticatorExtensions of [
+    { required: true }, { allowedBundleVersions: ["42"] }, { allowedValidationCategories: [4] },
+  ]) {
+    await withWorker(async (mf, db) => {
+      const proof = await seedEnrollment(db, fixtureTime);
+      const denied = await post(mf, "attest", proof);
+      assert.equal(denied.status, 403);
+      assert.deepEqual(await denied.json(), { ok: false, code: "build_not_allowed" });
+      assert.equal(await code(await post(mf, "attest", proof)), "invalid_challenge");
+      assert.equal(await db.prepare("SELECT * FROM app_attest_keys").first(), null);
+      assert.equal(await db.prepare("SELECT * FROM app_attest_evidence").first(), null);
+      const next = await post(mf, "challenge", { keyId: proof.keyId, purpose: "attestation" });
+      assert.equal((await next.json()).registered, false);
+    }, fixtureBindings({ authenticatorExtensions }), fixtureTime);
+  }
+});
+
+test("enrollment policy IDs survive audience and ordering changes and reflect policy changes", async () => {
+  const ids = [];
+  for (const authenticatorExtensions of [
+    { allowedBundleVersions: ["41", "42"] }, { allowedBundleVersions: ["42", "41"] },
+    { allowedBundleVersions: ["42"] }, {},
+  ]) {
+    await withWorker(async (mf) => {
+      const challenge = async (audience, purpose) => (await post(mf, "challenge", { audience, purpose })).json();
+      const { buildPolicyId } = await challenge("gateway", "attestation");
+      assert.match(buildPolicyId, /^[a-f0-9]{64}$/);
+      assert.equal((await challenge("apnw", "attestation")).buildPolicyId, buildPolicyId);
+      assert.equal((await challenge("gateway", "assertion")).buildPolicyId, undefined);
+      ids.push(buildPolicyId);
+    }, fixtureBindings({ authenticatorExtensions }));
+  }
+  assert.equal(ids[0], ids[1]);
+  assert.notEqual(ids[1], ids[2]);
+  assert.notEqual(ids[2], ids[3]);
 });
 
 test("Apple sandbox receipts enroll only with development enabled", async () => {

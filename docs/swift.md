@@ -62,11 +62,19 @@ enrollment is still pending, the identity throws
 Server registration loss, an expired pending challenge, or Apple's invalid-key
 error triggers bounded key recovery. Ordinary network failures preserve state.
 
+A 403 `build_not_allowed` clears the consumed proof and records the denial in
+the key store. Subsequent requests check registration, but skip key generation
+and attestation until the app version, OS version, or server policy changes.
+The default failure policy propagates the error without sending a request.
+
 ## Other service adapters
 
 `AppAttestEndpoint` takes a stable endpoint ID and asynchronous challenge and
 attestation closures. Challenge adapters return the exact UTF-8 challenge used
 by the shared Worker and may attach a service-specific challenge ID.
+Forward the optional `buildPolicyId` from enrollment challenges and map a
+build denial to `AppAttestError.server(status: 403, code: "build_not_allowed")`.
+Without a revision the client cannot detect a server-only policy change.
 
 ```swift
 let result = try await identity.withAssertion(

@@ -4,7 +4,7 @@ import { AsnError, Certificate } from "pkijs";
 import { verifyAttestation, verifyAssertion } from "node-app-attest";
 import { allowedExtensions, assertionExtensions, cborOptions, verifyMacPolicy } from "./policy.js";
 import { verifyReceipt } from "./receipt.js";
-import { InvalidProof } from "./proof.js";
+import { BuildNotAllowed, InvalidProof } from "./proof.js";
 import type { AppRegistration } from "./types.js";
 import type { AttestedKey } from "./store.js";
 
@@ -49,9 +49,7 @@ const rejectedAttestations = new Set([
   "nonce does not match", "keyId does not match", "appId does not match",
   "signCount is not 0", "aaguid is not valid", "development environment is not allowed",
   "credentialId does not match", "invalid authenticator data", "invalid authenticator extensions",
-  "authenticator extensions are required", "invalid apple_validation_category_01 extension",
-  "invalid apple_bundle_version_01 extension", "validation category is not allowed",
-  "bundle version is not allowed",
+  "invalid apple_validation_category_01 extension", "invalid apple_bundle_version_01 extension",
 ]);
 
 function verifyCredential(params: Parameters<typeof verifyAttestation>[0], chain: Uint8Array[]) {
@@ -92,9 +90,7 @@ export async function attest(app: AppRegistration, keyId: string, challenge: str
   const result = verifyCredential({
     attestation: bytes, keyId, challenge, ...identity(appleAppId),
     allowDevelopmentEnvironment: app.allowDevelopmentEnvironment === true,
-    ...(authenticatorExtensions && { authenticatorExtensions }),
   }, attStmt.x5c);
-  if (!allowedExtensions(result, authenticatorExtensions, result.environment)) throw new InvalidProof("Disallowed app build");
   const now = Date.now();
   const macPolicyVerified = verifyCertificates(leaf, issuer, now, app.macOSAppIds?.includes(appleAppId) === true);
   const clientDataHash = createHash("sha256").update(challenge).digest();
@@ -102,6 +98,8 @@ export async function attest(app: AppRegistration, keyId: string, challenge: str
     appleAppId, leaf, clientDataHash, environment: result.environment, now,
     ...(receiptAppIds && { receiptAppIds }),
   });
+  // node-app-attest parses the signed extensions. Apply policy only after all evidence verifies.
+  if (!allowedExtensions(result, authenticatorExtensions, result.environment)) throw new BuildNotAllowed();
   return { ...result, appleAppId, macPolicyVerified, clientDataHash: clientDataHash.toString("base64") };
 }
 

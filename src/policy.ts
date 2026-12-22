@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { decode } from "cbor2";
 import { fromBER, OctetString, Sequence, Constructed } from "asn1js";
 import { InvalidProof } from "./proof.js";
@@ -8,6 +9,17 @@ export const cborOptions = { rejectDuplicateKeys: true, maxDepth: 16 };
 export interface ExtensionValues {
   validationCategory?: number;
   bundleVersion?: string;
+}
+
+// One identifier across audiences. Reordering an allowlist must not trigger re-enrollment.
+export function buildPolicyId(policy?: ExtensionPolicy): string {
+  const categories = policy?.allowedValidationCategories;
+  const versions = policy?.allowedBundleVersions;
+  return createHash("sha256").update(JSON.stringify([
+    policy?.required === true,
+    categories && [...new Set(categories)].sort(),
+    versions && [...new Set(versions)].sort(),
+  ])).digest("hex");
 }
 
 // The same distribution and version policy applies at enrollment and on each assertion.

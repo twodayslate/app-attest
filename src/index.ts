@@ -2,7 +2,8 @@ import { createHash, timingSafeEqual } from "node:crypto";
 import { readConfig } from "./config.js";
 import { attest, assertRequest, textBindsChallenge, decodeBase64 } from "./apple.js";
 import { AuthStore } from "./store.js";
-import { InvalidProof } from "./proof.js";
+import { buildPolicyId } from "./policy.js";
+import { BuildNotAllowed, InvalidProof } from "./proof.js";
 import type { AppRegistration, Env, Failure, VerificationCode } from "./types.js";
 
 function json(value: object, status = 200): Response {
@@ -116,6 +117,7 @@ async function handle(request: Request, env: Env): Promise<Response> {
     return json({
       ok: true, challenge: await store.challenge(appId, audience, keyId as string, body.purpose),
       registered: accepted(key, app), expiresIn: 300,
+      ...(body.purpose === "attestation" && { buildPolicyId: buildPolicyId(app.authenticatorExtensions) }),
     });
   }
 
@@ -128,7 +130,8 @@ async function handle(request: Request, env: Env): Promise<Response> {
     catch (error) {
       if (!(error instanceof InvalidProof)) throw error;
       const consumed = await store.consume(body.challenge, appId, audience, keyId as string, "attestation");
-      return failure(consumed ? "invalid_attestation" : "invalid_challenge");
+      if (!consumed) return failure("invalid_challenge");
+      return error instanceof BuildNotAllowed ? failure("build_not_allowed", 403) : failure("invalid_attestation");
     }
     const result = await store.enroll(body.challenge, appId, audience, body.attestation, verified);
     return result === "ok" ? json({ ok: true }) : failure(result);

@@ -30,6 +30,7 @@ public actor AppAttestIdentity {
     public nonisolated let appId: String
     public nonisolated let scope: String
     private let namespace: String
+    private let build: String
     private let service: any AppAttestService
     private let keyStore: any AppAttestKeyStore
     private var endpoints: [String: AppAttestEndpoint] = [:]
@@ -37,6 +38,17 @@ public actor AppAttestIdentity {
     /// Use the same scope for gateway and APNW; use distinct scopes for independent backends/environments.
     public init(appId: String, scope: String, service: any AppAttestService = SystemAppAttestService(),
                 keyStore: any AppAttestKeyStore = KeychainAppAttestKeyStore.shared) throws {
+        let bundle = Bundle.main
+        let version = bundle.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? ""
+        let number = bundle.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? ""
+        let os = ProcessInfo.processInfo.operatingSystemVersion
+        let build = "\(version)/\(number)/\(os.majorVersion).\(os.minorVersion).\(os.patchVersion)"
+        try self.init(appId: appId, scope: scope, service: service, keyStore: keyStore, build: build)
+    }
+
+    init(appId: String, scope: String, service: any AppAttestService,
+         keyStore: any AppAttestKeyStore, build: String) throws {
+        self.build = build
         guard !appId.isEmpty, appId.utf8.allSatisfy({
             (65...90).contains($0) || (97...122).contains($0) || (48...57).contains($0) || [45, 46, 95].contains($0)
         }) else { throw AppAttestError.invalidAppId }
@@ -93,7 +105,12 @@ public actor AppAttestIdentity {
                 }
                 var challenge = try await endpoint.challenge(keyId: key.keyId, purpose: key.registered ? .assertion : .attestation)
                 if !challenge.registered {
-                    if key.registered {
+                    if key.rejectedBuild == build,
+                       challenge.buildPolicyId == nil || challenge.buildPolicyId == key.rejectedPolicyId {
+                        throw AppAttestError.server(status: 403, code: "build_not_allowed")
+                    }
+                    // A changed build or policy allows one fresh enrollment. The old proof was consumed.
+                    if key.registered || key.rejectedBuild != nil {
                         try await keyStore.save(nil, namespace: namespace)
                         continue
                     }
@@ -102,6 +119,7 @@ public actor AppAttestIdentity {
                         key.pendingChallenge = challenge.challenge
                         key.pendingChallengeId = challenge.id
                         key.pendingEndpointId = endpoint.id
+                        key.pendingBuild = build
                         try await keyStore.save(key, namespace: namespace)
                     }
                     guard let proof = key.pendingAttestation, let pendingChallenge = key.pendingChallenge,
@@ -112,6 +130,13 @@ public actor AppAttestIdentity {
                     }
                     do {
                         try await enrollmentEndpoint.attest(keyId: key.keyId, challenge: AppAttestChallenge(challenge: pendingChallenge, registered: false, id: key.pendingChallengeId), attestation: proof)
+                    } catch AppAttestError.server(status: 403, code: "build_not_allowed") {
+                        // Remember the build that produced the proof, even if it predates this launch.
+                        var rejected = AppAttestKey(keyId: key.keyId)
+                        rejected.rejectedBuild = key.pendingBuild ?? build
+                        rejected.rejectedPolicyId = challenge.buildPolicyId
+                        try await keyStore.save(rejected, namespace: namespace)
+                        throw AppAttestError.server(status: 403, code: "build_not_allowed")
                     } catch AppAttestError.server(let status, let code)
                         where attempt == 0 && status == 401 && ["invalid_challenge", "invalid_attestation"].contains(code ?? "") {
                         // A rejection can race a committed enrollment whose response was lost.
@@ -124,11 +149,8 @@ public actor AppAttestIdentity {
                     }
                 }
                 if !key.registered {
+                    key = AppAttestKey(keyId: key.keyId)
                     key.registered = true
-                    key.pendingAttestation = nil
-                    key.pendingChallenge = nil
-                    key.pendingEndpointId = nil
-                    key.pendingChallengeId = nil
                     try await keyStore.save(key, namespace: namespace)
                     challenge = try await endpoint.challenge(keyId: key.keyId, purpose: .assertion)
                     guard challenge.registered else { throw AppAttestError.invalidServerResponse }

@@ -26,10 +26,14 @@ public struct AppAttestChallenge: Sendable {
     public let registered: Bool
     public let id: String?
 
-    public init(challenge: String, registered: Bool, id: String? = nil) {
+    /// Opaque revision shared by enrollment endpoints for this app.
+    public let buildPolicyId: String?
+
+    public init(challenge: String, registered: Bool, id: String? = nil, buildPolicyId: String? = nil) {
         self.challenge = challenge
         self.registered = registered
         self.id = id
+        self.buildPolicyId = buildPolicyId
     }
 }
 
