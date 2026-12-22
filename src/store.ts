@@ -59,16 +59,6 @@ export class AuthStore {
     return results[0].results.length > 0;
   }
 
-  async migrate(appId: string, keyId: string, appleAppId: string, publicKey: string, environment: string, signCount: number): Promise<boolean> {
-    const row = await this.db.prepare(`INSERT INTO app_attest_keys (app_id,key_id,apple_app_id,public_key,environment,sign_count)
-      VALUES (?1,?2,?3,?4,?5,?6) ON CONFLICT(app_id,key_id) DO UPDATE SET
-        sign_count = MAX(app_attest_keys.sign_count, excluded.sign_count)
-      WHERE app_attest_keys.apple_app_id = excluded.apple_app_id AND app_attest_keys.public_key = excluded.public_key
-        AND app_attest_keys.environment = excluded.environment RETURNING key_id`)
-      .bind(appId, keyId, appleAppId, publicKey, environment, signCount).first();
-    return row !== null;
-  }
-
   async advance(appId: string, keyId: string, counter: number): Promise<boolean> {
     const row = await this.db.prepare(`UPDATE app_attest_keys SET sign_count = ?3
       WHERE app_id = ?1 AND key_id = ?2 AND sign_count < ?3 RETURNING key_id`)

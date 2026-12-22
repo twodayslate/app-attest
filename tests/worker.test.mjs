@@ -12,7 +12,7 @@ const apps = {
 };
 const keyId = Buffer.alloc(32, 1).toString("base64");
 
-async function withWorker(run, bindings = {}) {
+async function withWorker(run, bindings = {}, migrations) {
   const mf = new Miniflare(convertV4MiniflareOptions({
     scriptPath: ".wrangler/test-build/index.js", modules: true,
     compatibilityDate: "2026-12-01", compatibilityFlags: ["nodejs_compat"],
@@ -24,7 +24,7 @@ async function withWorker(run, bindings = {}) {
   }));
   try {
     const db = await mf.getD1Database("DB");
-    for (const file of (await readdir("migrations")).sort()) {
+    for (const file of migrations ?? (await readdir("migrations")).sort()) {
       for (const sql of (await readFile(`migrations/${file}`, "utf8")).split(";")) {
         if (sql.trim()) await db.prepare(sql).run();
       }
@@ -146,26 +146,7 @@ test("assertions verify exact payload bytes and use atomic counters shared acros
   });
 });
 
-test("legacy key migration is explicitly audience scoped and never lowers counters or replaces keys", async () => {
-  const { publicKey } = generateKeyPairSync("ec", { namedCurve: "prime256v1" });
-  const value = { appleAppId: apps.one.appleAppIds[0], environment: "production", signCount: 9,
-    publicKey: publicKey.export({ format: "pem", type: "spki" }) };
-  await withWorker(async (mf) => {
-    assert.equal(await code(await post(mf, "migrate-key", value)), "audience_not_allowed");
-    assert.equal((await post(mf, "migrate-key", { ...value, audience: "apnw" })).status, 200);
-    assert.equal((await post(mf, "migrate-key", { ...value, audience: "apnw", signCount: 2 })).status, 200);
-    const lookup = await (await post(mf, "key", {})).json();
-    assert.equal(lookup.signCount, 9);
-    assert.equal(lookup.evidence, null);
-    const other = generateKeyPairSync("ec", { namedCurve: "prime256v1" });
-    assert.equal(await code(await post(mf, "migrate-key", { ...value, audience: "apnw", publicKey: other.publicKey.export({ format: "pem", type: "spki" }) })), "invalid_attestation");
-    assert.equal((await post(mf, "migrate-key", { ...value, audience: "apnw", signCount: -1 })).status, 400);
-    assert.equal((await post(mf, "migrate-key", { ...value, audience: "apnw", environment: "development" })).status, 400);
-    assert.equal((await post(mf, "key", { audience: "other" })).status, 401);
-  }, { APP_ATTEST_APPS: JSON.stringify({ ...apps, one: { ...apps.one, migrationAudiences: ["apnw"] } }) });
-});
-
-test("private health checks require valid configuration and a reachable database", async () => {
+test("private health checks require valid configuration and the complete database schema", async () => {
   await withWorker(async (mf) => {
     const response = await post(mf, "health", {});
     assert.equal(response.status, 200);
@@ -174,6 +155,13 @@ test("private health checks require valid configuration and a reachable database
   await withWorker(async (mf) => {
     assert.equal((await post(mf, "health", {})).status, 503);
   }, { APP_ATTEST_APPS: "invalid" });
+  for (const migrations of [[], ["0001_app_attest.sql"]]) {
+    await withWorker(async (mf) => {
+      const response = await post(mf, "health", {});
+      assert.equal(response.status, 503);
+      assert.equal(await code(response), "verification_unavailable");
+    }, {}, migrations);
+  }
 });
 
 test("development attestations require opt-in and existing registrations can be revoked", async () => {

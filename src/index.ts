@@ -1,4 +1,4 @@
-import { createHash, createPublicKey, timingSafeEqual } from "node:crypto";
+import { createHash, timingSafeEqual } from "node:crypto";
 import { readConfig } from "./config";
 import { attest, assertRequest, decodeBase64 } from "./apple";
 import { AuthStore } from "./store";
@@ -30,14 +30,18 @@ function accepted(key: Awaited<ReturnType<AuthStore["key"]>>, app: AppRegistrati
 
 async function handle(request: Request, env: Env): Promise<Response> {
   const operation = new URL(request.url).pathname;
-  if (request.method !== "POST" || !["/v1/challenge", "/v1/attest", "/v1/verify", "/v1/key", "/v1/migrate-key", "/v1/health"].includes(operation)) {
+  if (request.method !== "POST" || !["/v1/challenge", "/v1/attest", "/v1/verify", "/v1/key", "/v1/health"].includes(operation)) {
     return new Response("Not found", { status: 404 });
   }
   let config;
   try { config = readConfig(env); }
   catch { return failure("auth_configuration_invalid", 503); }
   if (operation === "/v1/health") {
-    await env.DB.prepare("SELECT 1").first();
+    await env.DB.batch([
+      env.DB.prepare("SELECT app_id,key_id,apple_app_id,public_key,environment,sign_count FROM app_attest_keys LIMIT 0"),
+      env.DB.prepare("SELECT challenge,app_id,audience,key_id,purpose,expires_at FROM app_attest_challenges LIMIT 0"),
+      env.DB.prepare("SELECT app_id,key_id,attestation,client_data_hash,attested_at FROM app_attest_evidence LIMIT 0"),
+    ]);
     return json({ ok: true });
   }
 
@@ -76,23 +80,6 @@ async function handle(request: Request, env: Env): Promise<Response> {
     if (!accepted(key, app) || !key) return failure("unknown_key");
     return json({ ok: true, appId, audience, appleAppId: key.apple_app_id, environment: key.environment,
       publicKey: key.public_key, signCount: key.sign_count, evidence: await store.evidence(appId, keyId as string) });
-  }
-  if (operation === "/v1/migrate-key") {
-    if (!app.migrationAudiences?.includes(audience)) return failure("audience_not_allowed");
-    if (typeof body.appleAppId !== "string" || !app.appleAppIds.includes(body.appleAppId) ||
-      (body.environment !== "production" && !(body.environment === "development" && app.allowDevelopmentEnvironment)) ||
-      typeof body.signCount !== "number" || !Number.isInteger(body.signCount) || body.signCount < 0 || body.signCount > 0xffffffff ||
-      typeof body.publicKey !== "string" || body.publicKey.length > 4096) return failure("invalid_request", 400);
-    let publicKey;
-    try {
-      const parsed = createPublicKey(body.publicKey);
-      if (parsed.asymmetricKeyType !== "ec" || parsed.asymmetricKeyDetails?.namedCurve !== "prime256v1") throw new Error("Invalid key");
-      publicKey = parsed.export({ format: "pem", type: "spki" }).toString();
-    } catch { return failure("invalid_request", 400); }
-    if (!await store.migrate(appId, keyId as string, body.appleAppId, publicKey, body.environment as string, body.signCount)) {
-      return failure("invalid_attestation");
-    }
-    return json({ ok: true });
   }
   if (operation === "/v1/challenge") {
     if (body.purpose !== "attestation" && body.purpose !== "assertion") return failure("invalid_request", 400);

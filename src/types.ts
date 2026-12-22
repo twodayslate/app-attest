@@ -2,8 +2,6 @@ export interface AppRegistration {
   appleAppIds: string[];
   audiences: string[];
   allowDevelopmentEnvironment?: boolean;
-  /** Trusted service audiences allowed to import previously verified records. */
-  migrationAudiences?: string[];
 }
 
 export interface Env {
@@ -62,13 +60,6 @@ export interface VerifiedIdentity {
 }
 
 export interface KeyRequest extends AppAttestContext { keyId: string }
-
-export interface MigrationRequest extends KeyRequest {
-  appleAppId: string;
-  publicKey: string;
-  environment: "production" | "development";
-  signCount: number;
-}
 
 export interface EnrollmentEvidence {
   attestation: string;
