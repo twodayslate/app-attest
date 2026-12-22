@@ -18,6 +18,7 @@ public struct AppAttestKey: Codable, Sendable {
     struct PolicyRetry: Codable, Sendable {
         let previous: String
         let advertised: String
+        var build: String?
         var retryAfter: Date?
     }
     var policyRetry: PolicyRetry?
@@ -52,9 +53,25 @@ public struct AppAttestKey: Codable, Sendable {
         var fresh = AppAttestKey(keyId: keyId)
         if Self.sameInstallation(rejectedBuild, build), let previous = rejectedPolicyId,
            let policyId, previous != policyId {
-            fresh.policyRetry = PolicyRetry(previous: previous, advertised: policyId)
+            fresh.policyRetry = PolicyRetry(previous: previous, advertised: policyId, build: build)
+        } else {
+            fresh.policyRetry = retry(for: build)
         }
         return fresh
+    }
+
+    mutating func beginEnrollment(build: String) {
+        // Scope legacy records before pendingBuild is replaced by the new proof's build.
+        policyRetry = retry(for: build)
+        pendingBuild = build
+    }
+
+    private func retry(for build: String) -> PolicyRetry? {
+        guard var retry = policyRetry,
+              let recordedBuild = retry.build ?? pendingBuild ?? rejectedBuild,
+              Self.sameInstallation(recordedBuild, build) else { return nil }
+        retry.build = recordedBuild
+        return retry
     }
 
     func denied(by policyId: String?, now: Date) -> AppAttestKey {
@@ -63,7 +80,8 @@ public struct AppAttestKey: Codable, Sendable {
         denied.rejectedPolicyId = policyId
         // A later challenge or launch may lack metadata available at rejection time.
         denied.rejectionExpiresAt = now.addingTimeInterval(24 * 60 * 60)
-        if var retry = policyRetry, policyId == retry.previous || policyId == retry.advertised {
+        if let pendingBuild, var retry = retry(for: pendingBuild),
+           policyId == retry.previous || policyId == retry.advertised {
             retry.retryAfter = now.addingTimeInterval(60 * 60)
             denied.policyRetry = retry
         }

@@ -7,16 +7,19 @@ private actor Device: AppAttestService {
     var supported = true
     var generated = 0, attested = 0, asserted = 0
     var invalidNextAssertion = false
+    var invalidNextAttestation = false
     var hashes: [Data] = []
     func isSupported() -> Bool { supported }
     func setSupported(_ value: Bool) { supported = value }
     func invalidateNextAssertion() { invalidNextAssertion = true }
+    func invalidateNextAttestation() { invalidNextAttestation = true }
     func generateKey() -> String {
         generated += 1
         return Data(repeating: UInt8(generated), count: 32).base64EncodedString()
     }
-    func attestKey(_ keyId: String, clientDataHash: Data) -> Data {
+    func attestKey(_ keyId: String, clientDataHash: Data) throws -> Data {
         attested += 1
+        if invalidNextAttestation { invalidNextAttestation = false; throw AppAttestError.invalidKey }
         return Data("attestation".utf8)
     }
     func generateAssertion(_ keyId: String, clientDataHash: Data) throws -> Data {
@@ -36,6 +39,12 @@ private actor MemoryStore: AppAttestKeyStore {
     }
     func load(namespace: String) -> AppAttestKey? { keys[namespace] }
     func save(_ key: AppAttestKey?, namespace: String) { keys[namespace] = key }
+    func removeRetryBuild() {
+        for (namespace, var key) in keys {
+            key.policyRetry?.build = nil
+            keys[namespace] = key
+        }
+    }
 }
 
 @available(iOS 15, macOS 12, tvOS 15, watchOS 9, *)
@@ -440,6 +449,110 @@ final class AppAttestIdentityTests: XCTestCase {
         XCTAssertTrue(saved.deniesEnrollment(build: "42/55", policyId: "A", now: Date()))
         XCTAssertFalse(saved.deniesEnrollment(build: "42/55", policyId: nil, now: Date()))
         XCTAssertFalse(saved.deniesEnrollment(build: "42/unknown", policyId: "A", now: Date()))
+    }
+
+    func testPolicyRetrySurvivesAnExpiredPendingChallenge() async throws {
+        for legacy in [false, true] {
+            let device = Device(), store = MemoryStore(), backend = Backend()
+            let skew = AppAttestEndpoint(id: "gateway", challenge: { key, purpose in
+                await backend.setPolicy("A", deny: false)
+                return await backend.challenge(keyId: key, purpose: purpose, audience: "gateway")
+            }, attest: { key, challenge, _ in
+                await backend.setPolicy("B", deny: true)
+                try await backend.attest(keyId: key, challenge: challenge, audience: "gateway")
+            })
+            func client() throws -> AppAttestIdentity {
+                try AppAttestIdentity(appId: "one", scope: "prod", service: device, keyStore: store,
+                                      build: "42", executableId: 55)
+            }
+            try await expectBuildDenial(client(), skew, backend)
+            await backend.configure(failBefore: true)
+            do {
+                _ = try await send(client(), skew, backend)
+                XCTFail("Expected an interrupted upload")
+            } catch let error as URLError { XCTAssertEqual(error.code, .notConnectedToInternet) }
+            if legacy { await store.removeRetryBuild() }
+            try await store.roundTrip()
+            await backend.expireChallenges()
+            try await expectBuildDenial(client(), skew, backend)
+            let counts = await device.counts()
+            XCTAssertEqual(counts, [3, 3, 0])
+            try await store.roundTrip()
+            for _ in 0..<3 { try await expectBuildDenial(client(), skew, backend) }
+            let afterDenial = await device.counts(), sends = await backend.sends()
+            XCTAssertEqual(afterDenial, counts)
+            XCTAssertEqual(sends, 0)
+            await backend.setPolicy("C", deny: false)
+            _ = try await send(client(), endpoint(backend, "apnw"), backend)
+            let recovered = await device.counts()
+            XCTAssertEqual(recovered, [4, 4, 1])
+        }
+    }
+
+    func testAnUpdateBeforeCreatingTheRetryProofDoesNotInheritTheCooldown() async throws {
+        for legacy in [false, true] {
+            let device = Device(), store = MemoryStore(), backend = Backend()
+            func client(_ build: String) throws -> AppAttestIdentity {
+                try AppAttestIdentity(appId: "one", scope: "prod", service: device, keyStore: store,
+                                      build: build, executableId: 55)
+            }
+            let service = endpoint(backend, "gateway")
+            await backend.setPolicy("A", deny: true)
+            try await expectBuildDenial(client("42"), service, backend)
+            let entries = await store.keys
+            let deniedKeyId = try XCTUnwrap(entries.values.first?.keyId)
+            await backend.setPolicy("B", deny: true)
+            let interrupted = AppAttestEndpoint(id: service.id, challenge: { key, purpose in
+                guard key == deniedKeyId else { throw URLError(.notConnectedToInternet) }
+                return await backend.challenge(keyId: key, purpose: purpose, audience: "gateway")
+            }, attest: { _, _, _ in XCTFail("No upload expected before receiving a challenge") })
+            do {
+                _ = try await send(client("42"), interrupted, backend)
+                XCTFail("Expected an interrupted challenge request")
+            } catch let error as URLError { XCTAssertEqual(error.code, .notConnectedToInternet) }
+            if legacy { await store.removeRetryBuild() }
+            try await store.roundTrip()
+            let interruptedCounts = await device.counts()
+            XCTAssertEqual(interruptedCounts, [2, 1, 0])
+            // B rejects the updated build, but A has never evaluated this installation.
+            try await expectBuildDenial(client("43"), service, backend)
+            try await store.roundTrip()
+            await backend.setPolicy("A", deny: false)
+            _ = try await send(client("43"), service, backend)
+            let recovered = await device.counts()
+            XCTAssertEqual(recovered, [3, 3, 1])
+        }
+    }
+
+    func testPolicyRetrySurvivesAnInvalidHardwareKey() async throws {
+        let device = Device(), store = MemoryStore(), backend = Backend()
+        func client() throws -> AppAttestIdentity {
+            try AppAttestIdentity(appId: "one", scope: "prod", service: device, keyStore: store,
+                                  build: "42", executableId: 55)
+        }
+        let service = endpoint(backend, "gateway")
+        await backend.setPolicy("A", deny: true)
+        try await expectBuildDenial(client(), service, backend)
+        let entries = await store.keys
+        let deniedKeyId = try XCTUnwrap(entries.values.first?.keyId)
+        await backend.setPolicy("B", deny: true)
+        let interrupted = AppAttestEndpoint(id: service.id, challenge: { key, purpose in
+            guard key == deniedKeyId else { throw URLError(.notConnectedToInternet) }
+            return await backend.challenge(keyId: key, purpose: purpose, audience: "gateway")
+        }, attest: { _, _, _ in XCTFail("No upload expected before receiving a challenge") })
+        do {
+            _ = try await send(client(), interrupted, backend)
+            XCTFail("Expected an interrupted challenge request")
+        } catch is URLError {}
+        try await store.roundTrip()
+        await device.invalidateNextAttestation()
+        try await expectBuildDenial(client(), service, backend)
+        try await store.roundTrip()
+        await backend.setPolicy("A", deny: false)
+        try await expectBuildDenial(client(), service, backend)
+        let counts = await device.counts(), sends = await backend.sends()
+        XCTAssertEqual(counts, [3, 3, 0])
+        XCTAssertEqual(sends, 0)
     }
 
     func testOneEnrollmentAcrossGatewayAndAPNWWithDifferentChallenges() async throws {

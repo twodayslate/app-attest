@@ -82,6 +82,14 @@ survives relaunches and interrupted uploads. A third revision can be tried
 immediately. A challenge matching the rejecting revision stays blocked while
 the installation and policy are known to match.
 
+The retry history belongs to the installation that started the attempt. If the
+app or OS changes before a pending key creates its proof, the new installation
+does not inherit that history. Replacing an expired pending challenge or an
+invalid hardware key retains the history for the same installation, so a later
+denial still starts the one-hour cooldown. Older stored records use the build
+of their pending proof or denial when available. Without that evidence, the
+client allows one fresh attempt.
+
 If the executable identifier or either policy revision is unavailable, the
 client can retry after 24 hours from the denial. Registration checks do not
 restart the timer. Older records without a deadline allow one fresh attempt

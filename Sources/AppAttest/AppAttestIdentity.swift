@@ -124,11 +124,11 @@ public actor AppAttestIdentity {
                         continue
                     }
                     if key.pendingAttestation == nil {
+                        key.beginEnrollment(build: build)
                         key.pendingAttestation = try await service.attestKey(key.keyId, clientDataHash: hash(Data(challenge.challenge.utf8)))
                         key.pendingChallenge = challenge.challenge
                         key.pendingChallengeId = challenge.id
                         key.pendingEndpointId = endpoint.id
-                        key.pendingBuild = build
                         try await keyStore.save(key, namespace: namespace)
                     }
                     guard let proof = key.pendingAttestation, let pendingChallenge = key.pendingChallenge,
@@ -156,7 +156,9 @@ public actor AppAttestIdentity {
                         // Reconcile before replacing an already attested hardware key.
                         let reconciled = try await enrollmentEndpoint.challenge(keyId: key.keyId, purpose: .assertion)
                         if !reconciled.registered {
-                            try await keyStore.save(nil, namespace: namespace)
+                            let fresh = key.replacement(keyId: try await service.generateKey(), build: build,
+                                                        policyId: nil)
+                            try await keyStore.save(fresh, namespace: namespace)
                             continue
                         }
                     }
@@ -172,7 +174,11 @@ public actor AppAttestIdentity {
                 return AppAttestAssertion(keyId: key.keyId, challenge: challenge.challenge, assertion: assertion, challengeId: challenge.id)
             } catch {
                 if attempt == 0 && invalidKey(error) {
-                    try await keyStore.save(nil, namespace: namespace)
+                    if let key = try await keyStore.load(namespace: namespace) {
+                        let fresh = key.replacement(keyId: try await service.generateKey(), build: build,
+                                                    policyId: nil)
+                        try await keyStore.save(fresh, namespace: namespace)
+                    }
                     continue
                 }
                 throw error
