@@ -1,4 +1,6 @@
-import { fromBER, Integer, OctetString, Sequence, Set as ASNSet } from "asn1js";
+import {
+  type AsnSchemaType, type AsnType, compareSchema, fromBER, Integer, OctetString, Sequence, Set as ASNSet,
+} from "asn1js";
 import { AsnError, Certificate, ContentInfo, getCrypto, type ICryptoEngine, SignedData, SignedDataVerifyError } from "pkijs";
 import { InvalidProof } from "./proof.js";
 
@@ -36,6 +38,19 @@ function attributes(payload: ArrayBuffer): Map<number, Buffer> {
     fields.set(id, Buffer.from(value.getValue()));
   }
   return fields;
+}
+
+function parseCMS<T>(Type: { new (params: { schema: AsnType }): T; schema(): AsnSchemaType }, data: AsnType): T {
+  try {
+    return new Type({ schema: data });
+  } catch (cause) {
+    // PKIjs can throw a plain Error for a schema mismatch. Recheck only on
+    // failure so unexpected exceptions on well-formed data stay retryable.
+    if (cause instanceof AsnError || !compareSchema(data, data, Type.schema()).verified) {
+      throw new InvalidProof("Malformed CMS receipt", { cause });
+    }
+    throw cause;
+  }
 }
 
 async function verifySignature(signed: SignedData, now: number): Promise<void> {
@@ -83,17 +98,11 @@ interface ReceiptContext {
 export async function verifyReceipt(receipt: Buffer, context: ReceiptContext): Promise<void> {
   const { result, offset } = fromBER(receipt);
   if (offset !== receipt.length) throw new InvalidProof("Invalid CMS encoding");
-  let signed: SignedData;
-  try {
-    const container = new ContentInfo({ schema: result });
-    if (container.contentType !== "1.2.840.113549.1.7.2") throw new InvalidProof("Expected CMS SignedData");
-    signed = new SignedData({ schema: container.content });
-  } catch (error) {
-    if (error instanceof AsnError) throw new InvalidProof("Malformed CMS receipt", { cause: error });
-    throw error;
-  }
+  const container = parseCMS(ContentInfo, result);
+  if (container.contentType !== ContentInfo.SIGNED_DATA) throw new InvalidProof("Expected CMS SignedData");
+  const signed = parseCMS(SignedData, container.content);
   const { eContent, eContentType } = signed.encapContentInfo;
-  if (eContentType !== "1.2.840.113549.1.7.1" || !(eContent instanceof OctetString) ||
+  if (eContentType !== ContentInfo.DATA || !(eContent instanceof OctetString) ||
       signed.signerInfos.length !== 1) throw new InvalidProof("Invalid receipt content");
 
   await verifySignature(signed, context.now);

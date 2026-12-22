@@ -4,7 +4,9 @@ import { readFile, readdir } from "node:fs/promises";
 import { syncBuiltinESMExports } from "node:module";
 import { test } from "node:test";
 import worker from "../.wrangler/test-modules/src/index.js";
+import { Sequence } from "asn1js";
 import { decode, encode } from "cbor2";
+import { ContentInfo } from "pkijs";
 import { Miniflare, Log, LogLevel, convertV4MiniflareOptions } from "miniflare";
 
 const developerKey = "test-developer-key-with-at-least-32-characters";
@@ -178,18 +180,36 @@ test("a native certificate API outage leaves the same enrollment proof retryable
   }, fixtureBindings(), fixtureTime);
 });
 
-test("malformed certificate data still consumes the enrollment challenge", async () => {
-  await withWorker(async (mf, db) => {
-    const proof = await seedEnrollment(db, fixtureTime);
-    const decoded = decode(Buffer.from(proof.attestation, "base64"));
-    decoded.attStmt.x5c[0] = Uint8Array.of(1, 2, 3);
-    const malformed = { ...proof, attestation: Buffer.from(encode(decoded)).toString("base64") };
-    const response = await post(mf, "attest", malformed);
-    assert.equal(response.status, 401);
-    assert.equal(await code(response), "invalid_attestation");
-    assert.equal(await code(await post(mf, "attest", proof)), "invalid_challenge");
-  }, fixtureBindings(), fixtureTime);
-});
+// A Buffer input makes cbor2 decode byte strings as Buffers, which it then
+// encodes as maps. Check the unmodified round trip before changing one field.
+function changeStatement(proof, change) {
+  const bytes = Buffer.from(proof.attestation, "base64");
+  const decoded = decode(Uint8Array.from(bytes));
+  assert.deepEqual(Buffer.from(encode(decoded)), bytes);
+  change(decoded.attStmt);
+  return { ...proof, attestation: Buffer.from(encode(decoded)).toString("base64") };
+}
+
+for (const [field, change] of [
+  ["credential certificate", (statement) => { statement.x5c[0] = Uint8Array.of(1, 2, 3); }],
+  ["receipt ContentInfo", (statement) => { statement.receipt = new Uint8Array(new Sequence().toBER()); }],
+  ["receipt SignedData", (statement) => {
+    const container = new ContentInfo({ contentType: ContentInfo.SIGNED_DATA, content: new Sequence() });
+    statement.receipt = new Uint8Array(container.toSchema().toBER());
+  }],
+]) {
+  test(`malformed ${field} consumes the enrollment challenge`, async () => {
+    await withWorker(async (mf, db) => {
+      const proof = await seedEnrollment(db, fixtureTime);
+      const response = await post(mf, "attest", changeStatement(proof, change));
+      assert.equal(response.status, 401);
+      assert.equal(await code(response), "invalid_attestation");
+      assert.equal(await code(await post(mf, "attest", proof)), "invalid_challenge");
+      assert.equal(await db.prepare("SELECT * FROM app_attest_keys").first(), null);
+      assert.equal(await db.prepare("SELECT * FROM app_attest_evidence").first(), null);
+    }, fixtureBindings(), fixtureTime);
+  });
+}
 
 test("an unexpected receipt verifier error leaves the same enrollment proof retryable", async () => {
   // Fail first on the certificate chain (ASN.1 SEQUENCE), then the CMS

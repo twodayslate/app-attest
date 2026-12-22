@@ -3,6 +3,7 @@ import { test } from "node:test";
 import { decode, encode } from "cbor2";
 import { Constructed, OctetString, Sequence } from "asn1js";
 import { createHash } from "node:crypto";
+import { ContentInfo, SignedData } from "pkijs";
 import { assertRequest } from "../.wrangler/test-modules/src/apple.js";
 import { InvalidProof } from "../.wrangler/test-modules/src/proof.js";
 import { allowedExtensions, assertionExtensions, verifyMacPolicy } from "../.wrangler/test-modules/src/policy.js";
@@ -50,6 +51,15 @@ test("macOS requires Apple's exact ACL blob inside the certificate extension", (
   assert.throws(() => verifyMacPolicy(extension(expected.subarray(1))));
   assert.throws(() => verifyMacPolicy(expected));
 });
+
+for (const Type of [ContentInfo, SignedData]) {
+  test(`unexpected ${Type.name} parser failures remain retryable`, async (t) => {
+    const { attStmt } = decode(Buffer.from(fixture.attestation, "base64"));
+    const outage = new Error("Temporary parser failure");
+    t.mock.method(Type.prototype, "fromSchema", () => { throw outage; });
+    await assert.rejects(verifyReceipt(Buffer.from(attStmt.receipt), {}), (error) => error === outage);
+  });
+}
 
 test("Apple CMS verification checks the signed receipt, identity, challenge, key and freshness independently", async () => {
   const { attStmt } = decode(Buffer.from(fixture.attestation, "base64"));
