@@ -1,4 +1,8 @@
-import type { EnrollmentEvidence } from "./types";
+import type { EnrollmentEvidence } from "./types.js";
+import type { attest } from "./apple.js";
+
+const liveEnrollment = `challenge = ?1 AND app_id = ?2 AND audience = ?3 AND key_id = ?4
+  AND purpose = 'attestation' AND expires_at > ?5`;
 
 export type ChallengePurpose = "attestation" | "assertion";
 
@@ -9,6 +13,7 @@ export interface AttestedKey {
   public_key: string;
   environment: "production" | "development";
   sign_count: number;
+  mac_policy_verified: number | null;
 }
 
 export class AuthStore {
@@ -33,7 +38,9 @@ export class AuthStore {
   }
 
   key(appId: string, keyId: string): Promise<AttestedKey | null> {
-    return this.db.prepare("SELECT * FROM app_attest_keys WHERE app_id = ?1 AND key_id = ?2")
+    return this.db.prepare(`SELECT k.*, e.mac_policy_verified
+      FROM app_attest_keys k LEFT JOIN app_attest_evidence e USING (app_id, key_id)
+      WHERE k.app_id = ?1 AND k.key_id = ?2`)
       .bind(appId, keyId).first<AttestedKey>();
   }
 
@@ -42,21 +49,46 @@ export class AuthStore {
       .bind(appId, keyId).first<EnrollmentEvidence>();
   }
 
-  async register(appId: string, keyId: string, appleAppId: string, publicKey: string, environment: string,
-                 attestation: string, clientDataHash: string): Promise<boolean> {
-    const results = await this.db.batch([
-      this.db.prepare(`INSERT INTO app_attest_keys (app_id,key_id,apple_app_id,public_key,environment,sign_count)
-        VALUES (?1,?2,?3,?4,?5,0) ON CONFLICT(app_id,key_id) DO UPDATE SET key_id = excluded.key_id
-        WHERE app_attest_keys.apple_app_id = excluded.apple_app_id AND app_attest_keys.public_key = excluded.public_key
-          AND app_attest_keys.environment = excluded.environment RETURNING key_id`)
-        .bind(appId, keyId, appleAppId, publicKey, environment),
-      this.db.prepare(`INSERT INTO app_attest_evidence (app_id,key_id,attestation,client_data_hash,attested_at)
-        SELECT ?1,?2,?6,?7,?8 WHERE EXISTS (SELECT 1 FROM app_attest_keys
-          WHERE app_id = ?1 AND key_id = ?2 AND apple_app_id = ?3 AND public_key = ?4 AND environment = ?5)
-        ON CONFLICT(app_id,key_id) DO NOTHING`)
-        .bind(appId, keyId, appleAppId, publicKey, environment, attestation, clientDataHash, Date.now()),
+  async canEnroll(challenge: string, appId: string, audience: string, keyId: string): Promise<boolean> {
+    const row = await this.db.prepare(`SELECT 1 FROM app_attest_challenges WHERE ${liveEnrollment}`)
+      .bind(challenge, appId, audience, keyId, Date.now()).first();
+    return row !== null;
+  }
+
+  async enroll(challenge: string, appId: string, audience: string, proof: string,
+               verified: Awaited<ReturnType<typeof attest>>) {
+    const { keyId, appleAppId, publicKey, environment, clientDataHash, receipt } = verified;
+    const scope = [challenge, appId, audience, keyId, Date.now()];
+    const identity = [appleAppId, publicKey, environment];
+
+    // The preflight read is only an optimization. Recheck the entire scope inside
+    // D1's transaction. A concurrent winner leaves no source rows for either insert.
+    const [, evidence, consumed] = await this.db.batch([
+      this.db.prepare(`INSERT INTO app_attest_keys
+        (app_id, key_id, apple_app_id, public_key, environment, sign_count)
+        SELECT app_id, key_id, ?6, ?7, ?8, 0 FROM app_attest_challenges WHERE ${liveEnrollment}
+        ON CONFLICT(app_id, key_id) DO NOTHING`).bind(...scope, ...identity),
+      this.db.prepare(`INSERT INTO app_attest_evidence
+        (app_id, key_id, attested_at, attestation, client_data_hash, receipt,
+         validation_category, bundle_version, mac_policy_verified)
+        SELECT app_id, key_id, ?5, ?9, ?10, ?11, ?12, ?13, ?14 FROM app_attest_challenges
+        WHERE ${liveEnrollment} AND EXISTS (
+          SELECT 1 FROM app_attest_keys WHERE app_id = ?2 AND key_id = ?4
+          AND apple_app_id = ?6 AND public_key = ?7 AND environment = ?8
+        )
+        ON CONFLICT(app_id, key_id) DO UPDATE SET
+          attested_at = excluded.attested_at, attestation = excluded.attestation,
+          client_data_hash = excluded.client_data_hash, receipt = excluded.receipt,
+          validation_category = excluded.validation_category, bundle_version = excluded.bundle_version,
+          mac_policy_verified = excluded.mac_policy_verified
+        RETURNING key_id`).bind(...scope, ...identity, proof, clientDataHash, receipt,
+          verified.validationCategory ?? null, verified.bundleVersion ?? null, Number(verified.macPolicyVerified)),
+      this.db.prepare(`DELETE FROM app_attest_challenges WHERE ${liveEnrollment} RETURNING challenge`).bind(...scope),
     ]);
-    return results[0].results.length > 0;
+    if (!consumed || !evidence) throw new Error("Incomplete enrollment batch response");
+    if (!consumed.results.length) return "invalid_challenge";
+    if (!evidence.results.length) return "invalid_attestation";
+    return "ok";
   }
 
   async advance(appId: string, keyId: string, counter: number): Promise<boolean> {
