@@ -293,9 +293,9 @@ service. Both services then reuse the replacement. Ordinary policy changes and
 app updates need no new hardware key.
 
 Never automatically replay a protected business operation. The on-device
-implementation lives in [SwiftGateway](https://github.com/twodayslate/gateway-swift),
+implementation lives in [AppServices](https://github.com/twodayslate/app-services-swift),
 which includes the identity shared by Gateway and APNW. See its
-[identity and recovery documentation](https://github.com/twodayslate/gateway-swift/blob/main/docs/app-attest.md)
+[identity and recovery documentation](https://github.com/twodayslate/app-services-swift/blob/main/docs/app-attest.md)
 for persistence and reset behavior. This repository contains only the Worker
 service. Clients and services integrate through the versioned `/v1` HTTP API;
 Swift package releases do not need to track Worker commits. Keep `/v1` request
