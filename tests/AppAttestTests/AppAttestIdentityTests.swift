@@ -35,6 +35,7 @@ private actor MemoryStore: AppAttestKeyStore {
     func save(_ key: AppAttestKey?, namespace: String) { keys[namespace] = key }
 }
 
+@available(iOS 15, macOS 12, tvOS 15, watchOS 9, *)
 private actor Backend {
     var registered: Set<String> = []
     var challenges: [String: String] = [:]

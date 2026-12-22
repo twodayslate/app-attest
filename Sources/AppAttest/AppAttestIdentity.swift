@@ -4,6 +4,7 @@ import CryptoKit
 import DeviceCheck
 #endif
 
+@available(iOS 15, macOS 12, tvOS 15, watchOS 9, *)
 private actor IdentityRequestQueue {
     static let shared = IdentityRequestQueue()
     private var active: Set<String> = []
