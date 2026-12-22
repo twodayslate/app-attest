@@ -1,0 +1,24 @@
+name = "app-attest-development"
+main = "src/index.ts"
+compatibility_date = "2026-12-01"
+compatibility_flags = ["nodejs_compat"]
+workers_dev = false
+preview_urls = false
+
+[[d1_databases]]
+binding = "DB"
+database_name = "app_attest_local"
+database_id = "xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx"
+migrations_dir = "migrations"
+
+[env.production]
+name = "app-attest"
+workers_dev = false
+preview_urls = false
+
+[[env.production.d1_databases]]
+binding = "DB"
+database_name = "app_attest"
+# Replace with the ID returned by `wrangler d1 create app_attest` before deploying.
+database_id = "xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx"
+migrations_dir = "migrations"

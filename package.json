@@ -1,0 +1,27 @@
+{
+  "name": "@twodayslate/app-attest",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Shared Apple App Attest service for Cloudflare Workers service bindings",
+  "repository": "github:twodayslate/app-attest",
+  "engines": { "node": ">=24" },
+  "exports": { "./worker": "./src/index.ts", "./types": "./src/types.ts" },
+  "files": ["src", "migrations", "wrangler.toml", "README.md"],
+  "scripts": {
+    "dev": "wrangler dev",
+    "deploy": "wrangler deploy --env production",
+    "build": "wrangler deploy --dry-run --env '' --outdir .wrangler/test-build",
+    "typecheck": "tsc --noEmit",
+    "test": "npm run build && node --test tests/*.test.mjs"
+  },
+  "dependencies": { "node-app-attest": "2.2.0" },
+  "devDependencies": {
+    "@cloudflare/workers-types": "^5.20261217.1",
+    "@types/node": "^24.10.1",
+    "cbor2": "^2.4.2",
+    "miniflare": "^5.20261217.1",
+    "typescript": "^5.9.3",
+    "wrangler": "^4.176.2"
+  }
+}
