@@ -31,7 +31,6 @@ public actor AppAttestIdentity {
     public nonisolated let scope: String
     private let namespace: String
     private let build: String
-    private let hasExecutableId: Bool
 
     // A differently signed distribution can replace the executable without changing
     // either version number. This local hint only controls when to retry enrollment.
@@ -56,7 +55,6 @@ public actor AppAttestIdentity {
 
     init(appId: String, scope: String, service: any AppAttestService,
          keyStore: any AppAttestKeyStore, build: String, executableId: Int64? = nil) throws {
-        self.hasExecutableId = executableId != nil
         self.build = build + "/" + (executableId.map(String.init) ?? "unknown")
         guard !appId.isEmpty, appId.utf8.allSatisfy({
             (65...90).contains($0) || (97...122).contains($0) || (48...57).contains($0) || [45, 46, 95].contains($0)
@@ -117,9 +115,12 @@ public actor AppAttestIdentity {
                     if key.deniesEnrollment(build: build, policyId: challenge.buildPolicyId, now: Date()) {
                         throw AppAttestError.server(status: 403, code: "build_not_allowed")
                     }
-                    // A changed build or policy allows one fresh enrollment. The old proof was consumed.
                     if key.registered || key.rejectedBuild != nil {
-                        try await keyStore.save(nil, namespace: namespace)
+                        // Keep the old denial if key generation fails. Save the retry context
+                        // with its new key before starting another enrollment.
+                        let fresh = key.replacement(keyId: try await service.generateKey(), build: build,
+                                                    policyId: challenge.buildPolicyId)
+                        try await keyStore.save(fresh, namespace: namespace)
                         continue
                     }
                     if key.pendingAttestation == nil {
@@ -141,18 +142,11 @@ public actor AppAttestIdentity {
                     } catch let denial as AppAttestBuildRejection {
                         // A legacy or previous build's proof says nothing about this installation.
                         // The consumed proof can't be retried. Allow one fresh enrollment.
-                        if key.pendingBuild != build {
+                        if !AppAttestKey.sameInstallation(key.pendingBuild, build) {
                             try await keyStore.save(nil, namespace: namespace)
                             if attempt == 0 { continue }
                         } else {
-                            var rejected = AppAttestKey(keyId: key.keyId)
-                            rejected.rejectedBuild = build
-                            rejected.rejectedPolicyId = denial.buildPolicyId
-                            // Missing revision or file metadata cannot identify every policy or
-                            // distribution change. Limit recovery to one attempt per day.
-                            if !hasExecutableId || denial.buildPolicyId == nil {
-                                rejected.rejectionExpiresAt = Date().addingTimeInterval(86_400)
-                            }
+                            let rejected = key.denied(by: denial.buildPolicyId, now: Date())
                             try await keyStore.save(rejected, namespace: namespace)
                         }
                         throw AppAttestError.server(status: 403, code: "build_not_allowed")

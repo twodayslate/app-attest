@@ -68,12 +68,24 @@ identity allows one fresh enrollment. For a current proof, it saves the denial
 and checks registration on subsequent requests. The default failure policy
 propagates a denial without sending a protected request.
 
-A change to the app version, OS, executable or server policy permits a new
-enrollment. The local APFS content identifier helps detect a replacement such
-as a TestFlight-to-App Store transition with unchanged version numbers. It stays
-on the device, has no role in server verification, and leaves registered keys
-alone. If the executable identifier or rejecting policy revision is unavailable,
-a denial expires after 24 hours. The next request can then try once more.
+An app or OS version change permits fresh enrollment. The local APFS content
+identifier can also detect executable replacements, such as switching from
+TestFlight to the App Store with unchanged version numbers. Both identifiers
+must be available and different to establish a replacement. The identifier
+stays on the device and has no role in server verification. Registered keys
+remain usable across updates.
+
+When a challenge advertises a different policy revision, the identity allows
+one immediate enrollment attempt. If either of those two revisions rejects it,
+the client waits an hour before trying the alternate revision again. This limit
+survives relaunches and interrupted uploads. A third revision can be tried
+immediately. A challenge matching the rejecting revision stays blocked while
+the installation and policy are known to match.
+
+If the executable identifier or either policy revision is unavailable, the
+client can retry after 24 hours from the denial. Registration checks do not
+restart the timer. Older records without a deadline allow one fresh attempt
+when the comparison is incomplete.
 
 ## Other service adapters
 

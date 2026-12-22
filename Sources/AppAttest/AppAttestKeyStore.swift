@@ -11,13 +11,63 @@ public struct AppAttestKey: Codable, Sendable {
     public var pendingBuild: String?
     public var rejectedBuild: String?
     public var rejectedPolicyId: String?
+    /// Fallback deadline when the client cannot compare installation or policy metadata.
     public var rejectionExpiresAt: Date?
 
+    // Keep the reason for a replacement through a pending upload and process restart.
+    struct PolicyRetry: Codable, Sendable {
+        let previous: String
+        let advertised: String
+        var retryAfter: Date?
+    }
+    var policyRetry: PolicyRetry?
+
+    // Only two known, different executable identifiers establish a replacement.
+    // The final component of the stored build is the APFS identifier or "unknown".
+    static func sameInstallation(_ recorded: String?, _ current: String) -> Bool {
+        guard let recorded else { return false }
+        if recorded == current { return true }
+        guard recorded.hasSuffix("/unknown") || current.hasSuffix("/unknown"),
+              let lhs = recorded.lastIndex(of: "/"), let rhs = current.lastIndex(of: "/") else { return false }
+        return recorded[..<lhs] == current[..<rhs]
+    }
+
     func deniesEnrollment(build: String, policyId: String?, now: Date) -> Bool {
-        guard rejectedBuild == build else { return false }
-        if let rejectionExpiresAt, now >= rejectionExpiresAt { return false }
-        if let rejectedPolicyId, let policyId { return rejectedPolicyId == policyId }
+        guard let rejectedBuild, Self.sameInstallation(rejectedBuild, build) else { return false }
+        if let rejectedPolicyId, let policyId, rejectedPolicyId != policyId {
+            // One immediate attempt can confirm a rollback. If that attempt was denied,
+            // pause only this pair of revisions, leaving genuinely new policies eligible.
+            guard let retry = policyRetry, let retryAfter = retry.retryAfter else { return false }
+            return now < retryAfter && (policyId == retry.advertised || policyId == retry.previous)
+        }
+        if rejectedPolicyId == nil || policyId == nil ||
+            rejectedBuild.hasSuffix("/unknown") || build.hasSuffix("/unknown") {
+            // Older records without a deadline get one opportunity to refresh.
+            return rejectionExpiresAt.map { now < $0 } ?? false
+        }
         return true
+    }
+
+    func replacement(keyId: String, build: String, policyId: String?) -> AppAttestKey {
+        var fresh = AppAttestKey(keyId: keyId)
+        if Self.sameInstallation(rejectedBuild, build), let previous = rejectedPolicyId,
+           let policyId, previous != policyId {
+            fresh.policyRetry = PolicyRetry(previous: previous, advertised: policyId)
+        }
+        return fresh
+    }
+
+    func denied(by policyId: String?, now: Date) -> AppAttestKey {
+        var denied = AppAttestKey(keyId: keyId)
+        denied.rejectedBuild = pendingBuild
+        denied.rejectedPolicyId = policyId
+        // A later challenge or launch may lack metadata available at rejection time.
+        denied.rejectionExpiresAt = now.addingTimeInterval(24 * 60 * 60)
+        if var retry = policyRetry, policyId == retry.previous || policyId == retry.advertised {
+            retry.retryAfter = now.addingTimeInterval(60 * 60)
+            denied.policyRetry = retry
+        }
+        return denied
     }
 
     public init(keyId: String) { self.keyId = keyId }

@@ -275,10 +275,12 @@ for retry until it expires.
    registration in case another submission committed. If still unregistered and
    the proof is invalid or expired, restart enrollment with a new key.
 4. A 403 `build_not_allowed` also consumes the challenge. Discard the proof
-   and remember the denial for the installation that made the proof. For a
-   previous or unknown installation, allow one fresh enrollment. Otherwise
-   check registration as usual and wait for the installation, OS or build policy
-   to change. See [Swift recovery](docs/swift.md) for older adapter behavior.
+   and remember the denial for the installation that made the proof. A previous
+   build or a legacy proof with no build record permits one fresh attempt.
+   Check registration as usual. Allow a retry on a policy change and back off if
+   the same two revisions keep disagreeing. Missing metadata alone does not
+   establish an installation change. See [Swift recovery](docs/swift.md) for
+   retry limits and handling of older servers.
 
 Do not retry a protected business operation automatically. Reconciliation here
 applies only to key enrollment.

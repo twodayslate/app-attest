@@ -31,6 +31,9 @@ private actor Device: AppAttestService {
 
 private actor MemoryStore: AppAttestKeyStore {
     var keys: [String: AppAttestKey] = [:]
+    func roundTrip() throws {
+        keys = try JSONDecoder().decode([String: AppAttestKey].self, from: JSONEncoder().encode(keys))
+    }
     func load(namespace: String) -> AppAttestKey? { keys[namespace] }
     func save(_ key: AppAttestKey?, namespace: String) { keys[namespace] = key }
 }
@@ -252,7 +255,9 @@ final class AppAttestIdentityTests: XCTestCase {
             } catch AppAttestError.server(status: 403, code: "build_not_allowed") {}
         }
         let denied = await store.keys.values.first
-        XCTAssertNil(denied?.rejectionExpiresAt)
+        let saved = try XCTUnwrap(denied)
+        XCTAssertTrue(saved.deniesEnrollment(build: try XCTUnwrap(saved.rejectedBuild),
+                                             policyId: "app-store-only", now: .distantFuture))
         await backend.setPolicy("app-store-only", deny: false)
         let key = try await send(client(2), endpoint(backend, "gateway"), backend)
         let retained = try await send(client(3), endpoint(backend, "apnw"), backend)
@@ -285,6 +290,156 @@ final class AppAttestIdentityTests: XCTestCase {
             let counts = await device.counts()
             XCTAssertEqual(counts, [2, 2, 1])
         }
+    }
+
+    private func expectBuildDenial(_ client: AppAttestIdentity, _ service: AppAttestEndpoint,
+                                   _ backend: Backend) async throws {
+        do {
+            _ = try await send(client, service, backend)
+            XCTFail("Expected a build policy denial")
+        } catch AppAttestError.server(status: 403, code: "build_not_allowed") {}
+    }
+
+    func testRollbackToChallengesWithoutRevisionUsesOriginalDeadline() async throws {
+        let device = Device(), store = MemoryStore(), backend = Backend()
+        func client() throws -> AppAttestIdentity {
+            try AppAttestIdentity(appId: "one", scope: "prod", service: device, keyStore: store,
+                                  build: "42", executableId: 55)
+        }
+        await backend.setPolicy("strict", deny: true)
+        try await expectBuildDenial(client(), endpoint(backend, "gateway"), backend)
+        let entries = await store.keys
+        let (namespace, saved) = try XCTUnwrap(entries.first)
+        let expiry = try XCTUnwrap(saved.rejectionExpiresAt)
+        let build = try XCTUnwrap(saved.rejectedBuild)
+        XCTAssertTrue(saved.deniesEnrollment(build: build, policyId: nil, now: expiry.addingTimeInterval(-1)))
+        XCTAssertFalse(saved.deniesEnrollment(build: build, policyId: nil, now: expiry))
+        XCTAssertTrue(saved.deniesEnrollment(build: build, policyId: "strict", now: expiry))
+
+        await backend.setPolicy(nil, deny: false)
+        try await expectBuildDenial(client(), endpoint(backend, "apnw"), backend)
+        let afterCheck = await store.load(namespace: namespace)
+        XCTAssertEqual(afterCheck?.rejectionExpiresAt, expiry)
+        var expired = saved
+        expired.rejectionExpiresAt = .distantPast
+        await store.save(expired, namespace: namespace)
+        _ = try await send(client(), endpoint(backend, "apnw"), backend)
+        let counts = await device.counts()
+        XCTAssertEqual(counts, [2, 2, 1])
+    }
+
+    func testIntermittentExecutableMetadataDoesNotReplaceDeniedKeys() async throws {
+        for identifiers: [Int64?] in [[123, nil, 123, nil], [nil, 123, nil, 123]] {
+            let device = Device(), store = MemoryStore(), backend = Backend()
+            await backend.setPolicy("strict", deny: true)
+            for id in identifiers {
+                let client = try AppAttestIdentity(appId: "one", scope: "prod", service: device, keyStore: store,
+                                                   build: "42", executableId: id)
+                try await expectBuildDenial(client, endpoint(backend, "gateway"), backend)
+            }
+            let counts = await device.counts(), uploads = await backend.enrolledAudiences()
+            XCTAssertEqual(counts, [1, 1, 0])
+            XCTAssertEqual(uploads, ["gateway"])
+        }
+    }
+
+    func testPendingProofPreservesKnownExecutableWhenMetadataDisappears() async throws {
+        let device = Device(), store = MemoryStore(), backend = Backend()
+        func client(_ id: Int64?) throws -> AppAttestIdentity {
+            try AppAttestIdentity(appId: "one", scope: "prod", service: device, keyStore: store,
+                                  build: "42", executableId: id)
+        }
+        let service = endpoint(backend, "gateway")
+        await backend.configure(failBefore: true)
+        do {
+            _ = try await send(client(123), service, backend)
+            XCTFail("Expected an interrupted upload")
+        } catch let error as URLError { XCTAssertEqual(error.code, .notConnectedToInternet) }
+        await backend.setPolicy("strict", deny: true)
+        try await expectBuildDenial(client(nil), service, backend)
+        try await expectBuildDenial(client(123), service, backend)
+        let denied = await device.counts()
+        XCTAssertEqual(denied, [1, 1, 0])
+        await backend.setPolicy("strict", deny: false)
+        _ = try await send(client(456), service, backend)
+        let recovered = await device.counts()
+        XCTAssertEqual(recovered, [2, 2, 1])
+    }
+
+    func testRepeatedChallengeAndVerifierDisagreementBacksOffAcrossRelaunch() async throws {
+        let device = Device(), store = MemoryStore(), backend = Backend()
+        let skew = AppAttestEndpoint(id: "gateway", challenge: { key, purpose in
+            await backend.setPolicy("A", deny: false)
+            return await backend.challenge(keyId: key, purpose: purpose, audience: "gateway")
+        }, attest: { key, challenge, _ in
+            await backend.setPolicy("B", deny: true)
+            try await backend.attest(keyId: key, challenge: challenge, audience: "gateway")
+        })
+        func client() throws -> AppAttestIdentity {
+            try AppAttestIdentity(appId: "one", scope: "prod", service: device, keyStore: store,
+                                  build: "42", executableId: 55)
+        }
+        for _ in 0..<4 {
+            try await expectBuildDenial(client(), skew, backend)
+            try await store.roundTrip()
+        }
+        let counts = await device.counts(), uploads = await backend.enrolledAudiences()
+        XCTAssertEqual(counts, [2, 2, 0])
+        XCTAssertEqual(uploads, ["gateway", "gateway"])
+        let entries = await store.keys
+        let saved = try XCTUnwrap(entries.values.first)
+        let build = try XCTUnwrap(saved.rejectedBuild)
+        let retry = try XCTUnwrap(saved.policyRetry?.retryAfter)
+        XCTAssertTrue(saved.deniesEnrollment(build: build, policyId: "A", now: retry.addingTimeInterval(-1)))
+        XCTAssertFalse(saved.deniesEnrollment(build: build, policyId: "A", now: retry))
+        XCTAssertTrue(saved.deniesEnrollment(build: build, policyId: "B", now: retry))
+        XCTAssertFalse(saved.deniesEnrollment(build: "42/56", policyId: "A", now: Date()))
+        await backend.setPolicy("C", deny: false)
+        _ = try await send(client(), endpoint(backend, "apnw"), backend)
+        let recovered = await device.counts()
+        XCTAssertEqual(recovered, [3, 3, 1])
+    }
+
+    func testPolicyRetrySurvivesAnInterruptedUploadAndAlternatingRevisions() async throws {
+        let device = Device(), store = MemoryStore(), backend = Backend()
+        func client() throws -> AppAttestIdentity {
+            try AppAttestIdentity(appId: "one", scope: "prod", service: device, keyStore: store,
+                                  build: "42", executableId: 55)
+        }
+        let service = endpoint(backend, "gateway")
+        await backend.setPolicy("A", deny: true)
+        try await expectBuildDenial(client(), service, backend)
+        await backend.setPolicy("B", deny: true)
+        await backend.configure(failBefore: true)
+        do {
+            _ = try await send(client(), service, backend)
+            XCTFail("Expected an interrupted upload")
+        } catch let error as URLError { XCTAssertEqual(error.code, .notConnectedToInternet) }
+        try await store.roundTrip()
+        try await expectBuildDenial(client(), service, backend)
+        for revision in ["A", "B", "A"] {
+            await backend.setPolicy(revision, deny: true)
+            try await expectBuildDenial(client(), endpoint(backend, "apnw"), backend)
+        }
+        let counts = await device.counts()
+        XCTAssertEqual(counts, [2, 2, 0])
+        let entries = await store.keys
+        let (namespace, saved) = try XCTUnwrap(entries.first)
+        var expired = saved
+        expired.policyRetry?.retryAfter = .distantPast
+        await store.save(expired, namespace: namespace)
+        await backend.setPolicy("A", deny: false)
+        _ = try await send(client(), service, backend)
+        let recovered = await device.counts()
+        XCTAssertEqual(recovered, [3, 3, 1])
+    }
+
+    func testLegacyDenialWithoutDeadlineCanRecoverWhenMetadataDisappears() throws {
+        let data = Data(#"{"keyId":"old","registered":false,"rejectedBuild":"42/55","rejectedPolicyId":"A"}"#.utf8)
+        let saved = try JSONDecoder().decode(AppAttestKey.self, from: data)
+        XCTAssertTrue(saved.deniesEnrollment(build: "42/55", policyId: "A", now: Date()))
+        XCTAssertFalse(saved.deniesEnrollment(build: "42/55", policyId: nil, now: Date()))
+        XCTAssertFalse(saved.deniesEnrollment(build: "42/unknown", policyId: "A", now: Date()))
     }
 
     func testOneEnrollmentAcrossGatewayAndAPNWWithDifferentChallenges() async throws {
