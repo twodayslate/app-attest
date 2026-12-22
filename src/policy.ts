@@ -1,7 +1,7 @@
 import { decode } from "cbor2";
 import { fromBER, OctetString, Sequence, Constructed } from "asn1js";
 import { InvalidProof } from "./proof.js";
-import type { ExtensionPolicy } from "./types";
+import type { ExtensionPolicy } from "./types.js";
 
 export const cborOptions = { rejectDuplicateKeys: true, maxDepth: 16 };
 
@@ -31,7 +31,7 @@ export function assertionExtensions(data: Uint8Array): ExtensionValues {
   // Apple assertions can set AT (0x40) without including credential data.
   // The counter always ends at byte 37. Extensions may follow even with ED clear.
   if (data.length < 37) throw new InvalidProof("Malformed assertion data");
-  if (data.length === 37 && !(data[32] & 0x80)) return {};
+  if (data.length === 37 && !(data[32]! & 0x80)) return {};
   const map = decode(data.subarray(37), { ...cborOptions, preferMap: true });
   if (!(map instanceof Map)) throw new InvalidProof("Invalid assertion extensions");
   if ((map.has("apple_validation_category_01") && map.has("validationCategory")) ||

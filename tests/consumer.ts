@@ -1,4 +1,4 @@
-// Compile through the public exports with standard TypeScript import rules.
+// Exercise both public exports from a strict NodeNext consumer.
 import worker from "@twodayslate/app-attest/worker";
 import type { Env } from "@twodayslate/app-attest/types";
 

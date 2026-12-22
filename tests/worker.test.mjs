@@ -114,9 +114,14 @@ test("invalid macOS identities and malformed extension policies fail configurati
     { receiptAppIds: { [fixtureAppId]: "malformed" } },
     { authenticatorExtensions: { allowedValidationCategories: [0] } },
     { authenticatorExtensions: { allowedBundleVersions: [] } },
+    { authenticatorExtensions: { allowedBundleVersions: [" "] } },
+    { authenticatorExtensions: { allowedBundleVersions: ["42", "\t\n"] } },
     { authenticatorExtensions: { required: "true" } },
   ]) {
     await withWorker(async (mf) => {
+      const health = await post(mf, "health", {});
+      assert.equal(health.status, 503);
+      assert.equal(await code(health), "auth_configuration_invalid");
       const response = await post(mf, "challenge", { purpose: "attestation" });
       assert.equal(response.status, 503);
       assert.equal(await code(response), "auth_configuration_invalid");
@@ -191,6 +196,7 @@ function changeStatement(proof, change) {
 }
 
 for (const [field, change] of [
+  ["certificate chain", (statement) => { statement.x5c.pop(); }],
   ["credential certificate", (statement) => { statement.x5c[0] = Uint8Array.of(1, 2, 3); }],
   ["receipt ContentInfo", (statement) => { statement.receipt = new Uint8Array(new Sequence().toBER()); }],
   ["receipt SignedData", (statement) => {

@@ -3,7 +3,7 @@ import { readConfig } from "./config.js";
 import { attest, assertRequest, textBindsChallenge, decodeBase64 } from "./apple.js";
 import { AuthStore } from "./store.js";
 import { InvalidProof } from "./proof.js";
-import type { AppRegistration, Env, Failure, VerificationCode } from "./types";
+import type { AppRegistration, Env, Failure, VerificationCode } from "./types.js";
 
 function json(value: object, status = 200): Response {
   return Response.json(value, { status, headers: { "Cache-Control": "no-store" } });

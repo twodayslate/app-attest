@@ -1,6 +1,10 @@
 {
   "extends": "../tsconfig.json",
   "compilerOptions": {
+    "module": "NodeNext",
+    "moduleResolution": "NodeNext",
+    "exactOptionalPropertyTypes": true,
+    "noUncheckedIndexedAccess": true,
     "allowImportingTsExtensions": false,
     "noEmit": false,
     "noEmitOnError": true,

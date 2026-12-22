@@ -83,11 +83,14 @@ The default accepts older clients without the optional extensions. When present,
 a version must be nonempty and a distribution category must be TestFlight (2),
 App Store (4), enterprise/ad hoc (5) or Developer ID (6). Development attestations
 also allow a development signature (3). A configured list replaces the default
-and requires its field. `required` requires both. The Worker checks the build at
-enrollment and on each signed assertion. It keeps the enrollment build as
-historical evidence. After an update, an allowed build can use the existing key
-and counter even if the original build has left the allowlist. Keep older builds
-on the list for as long as they should be able to send requests.
+and requires its field. `required` requires both. If any bundle version in the
+allowlist is blank, the Worker returns HTTP 503, including on health checks.
+
+The Worker checks the build at enrollment and on each signed assertion. It keeps
+the enrollment build as historical evidence. After an update, an allowed build
+can use the existing key and counter even if the original build has left the
+allowlist. Keep older builds on the list for as long as they should be able to
+send requests.
 
 The Worker verifies the credential chain and validity dates, then independently
 checks the signed CMS receipt against Apple's G3 root, the attested certificate,
@@ -274,7 +277,7 @@ npm run typecheck
 npm test
 ```
 
-The test command compiles a TypeScript consumer of both package exports, runs
+The test command compiles a strict NodeNext consumer of both package exports, runs
 the bundled Worker in Workerd with local D1, and checks policy and receipt
 handling in Node. Tests cover production and development attestations,
 receipt signatures and freshness, distinct signing and receipt identities,

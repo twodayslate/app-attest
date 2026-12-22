@@ -1,4 +1,4 @@
-import type { AppRegistration, Env } from "./types";
+import type { AppRegistration, Env } from "./types.js";
 
 export interface Config {
   apps: Record<string, AppRegistration>;
@@ -16,7 +16,8 @@ function parse(value: string | undefined): Record<string, unknown> {
 }
 
 function strings(value: unknown): value is string[] {
-  return Array.isArray(value) && value.length > 0 && value.every((item) => typeof item === "string" && item.length > 0);
+  return Array.isArray(value) && value.length > 0 &&
+    value.every((item) => typeof item === "string" && item.trim().length > 0);
 }
 
 function validPolicy(value: unknown): boolean {

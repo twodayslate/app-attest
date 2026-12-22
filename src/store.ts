@@ -1,5 +1,5 @@
-import type { EnrollmentEvidence } from "./types";
-import type { attest } from "./apple";
+import type { EnrollmentEvidence } from "./types.js";
+import type { attest } from "./apple.js";
 
 const liveEnrollment = `challenge = ?1 AND app_id = ?2 AND audience = ?3 AND key_id = ?4
   AND purpose = 'attestation' AND expires_at > ?5`;
@@ -85,6 +85,7 @@ export class AuthStore {
           verified.validationCategory ?? null, verified.bundleVersion ?? null, Number(verified.macPolicyVerified)),
       this.db.prepare(`DELETE FROM app_attest_challenges WHERE ${liveEnrollment} RETURNING challenge`).bind(...scope),
     ]);
+    if (!consumed || !evidence) throw new Error("Incomplete enrollment batch response");
     if (!consumed.results.length) return "invalid_challenge";
     if (!evidence.results.length) return "invalid_attestation";
     return "ok";
