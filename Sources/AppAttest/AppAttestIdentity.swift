@@ -30,12 +30,6 @@ public actor AppAttestIdentity {
     public nonisolated let appId: String
     public nonisolated let scope: String
     private let namespace: String
-    private let build: String
-
-    // A differently signed distribution can replace the executable without changing
-    // either version number. This local hint only controls when to retry enrollment.
-    private static let executableId = try? Bundle.main.executableURL?
-        .resourceValues(forKeys: [.fileContentIdentifierKey]).fileContentIdentifier
 
     private let service: any AppAttestService
     private let keyStore: any AppAttestKeyStore
@@ -44,18 +38,6 @@ public actor AppAttestIdentity {
     /// Use the same scope for gateway and APNW; use distinct scopes for independent backends/environments.
     public init(appId: String, scope: String, service: any AppAttestService = SystemAppAttestService(),
                 keyStore: any AppAttestKeyStore = KeychainAppAttestKeyStore.shared) throws {
-        let bundle = Bundle.main
-        let version = bundle.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? ""
-        let number = bundle.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? ""
-        let os = ProcessInfo.processInfo.operatingSystemVersion
-        let build = "\(version)/\(number)/\(os.majorVersion).\(os.minorVersion).\(os.patchVersion)"
-        try self.init(appId: appId, scope: scope, service: service, keyStore: keyStore,
-                      build: build, executableId: Self.executableId)
-    }
-
-    init(appId: String, scope: String, service: any AppAttestService,
-         keyStore: any AppAttestKeyStore, build: String, executableId: Int64? = nil) throws {
-        self.build = build + "/" + (executableId.map(String.init) ?? "unknown")
         guard !appId.isEmpty, appId.utf8.allSatisfy({
             (65...90).contains($0) || (97...122).contains($0) || (48...57).contains($0) || [45, 46, 95].contains($0)
         }) else { throw AppAttestError.invalidAppId }
@@ -99,6 +81,20 @@ public actor AppAttestIdentity {
         }
     }
 
+    /// Explicitly starts a new shared enrollment on the next request. Use this only
+    /// after an unrecoverable key or receipt condition. All services reuse the replacement.
+    public func resetEnrollment() async throws {
+        await IdentityRequestQueue.shared.acquire(namespace)
+        do {
+            try Task.checkCancellation()
+            try await keyStore.save(nil, namespace: namespace)
+            await IdentityRequestQueue.shared.release(namespace)
+        } catch {
+            await IdentityRequestQueue.shared.release(namespace)
+            throw error
+        }
+    }
+
     private func prepare(using endpoint: AppAttestEndpoint,
                          payload: @Sendable (String) throws -> Data) async throws -> AppAttestAssertion {
         guard await service.isSupported() else { throw AppAttestError.unsupported }
@@ -110,81 +106,83 @@ public actor AppAttestIdentity {
                     key = AppAttestKey(keyId: try await service.generateKey())
                     try await keyStore.save(key, namespace: namespace)
                 }
-                var challenge = try await endpoint.challenge(keyId: key.keyId, purpose: key.registered ? .assertion : .attestation)
-                if !challenge.registered {
-                    if key.deniesEnrollment(build: build, policyId: challenge.buildPolicyId, now: Date()) {
-                        throw AppAttestError.server(status: 403, code: "build_not_allowed")
-                    }
-                    if key.registered || key.rejectedBuild != nil {
-                        // Keep the old denial if key generation fails. Save the retry context
-                        // with its new key before starting another enrollment.
-                        let fresh = key.replacement(keyId: try await service.generateKey(), build: build,
-                                                    policyId: challenge.buildPolicyId)
-                        try await keyStore.save(fresh, namespace: namespace)
+                let purpose: AppAttestChallengePurpose = key.registered ? .assertion : .attestation
+                var challenge = try await endpoint.challenge(keyId: key.keyId, purpose: purpose)
+                try checkKeyStatus(challenge)
+                if challenge.registered {
+                    key.state = .registered
+                    try await keyStore.save(key, namespace: namespace)
+                } else {
+                    switch key.state {
+                    case .registered, .needsReplacement:
+                        try await keyStore.save(nil, namespace: namespace)
                         continue
-                    }
-                    if key.pendingAttestation == nil {
-                        key.beginEnrollment(build: build)
-                        key.pendingAttestation = try await service.attestKey(key.keyId, clientDataHash: hash(Data(challenge.challenge.utf8)))
-                        key.pendingChallenge = challenge.challenge
-                        key.pendingChallengeId = challenge.id
-                        key.pendingEndpointId = endpoint.id
+                    case .rejected:
+                        // Older servers discard policy-denied enrollments. Keep their
+                        // consumed key until the caller explicitly requests renewal.
+                        throw AppAttestError.server(status: 403, code: "build_not_allowed")
+                    case .created:
+                        let proof = try await service.attestKey(key.keyId, clientDataHash: hash(Data(challenge.challenge.utf8)))
+                        key.state = .pending(.init(attestation: proof, challenge: challenge.challenge,
+                                                   challengeId: challenge.id, endpointId: endpoint.id))
                         try await keyStore.save(key, namespace: namespace)
+                    case .pending:
+                        break
                     }
-                    guard let proof = key.pendingAttestation, let pendingChallenge = key.pendingChallenge,
-                          let pendingEndpointId = key.pendingEndpointId else { throw AppAttestError.invalidServerResponse }
-                    // Challenges are audience scoped: finish a pending proof through its original endpoint.
-                    guard let enrollmentEndpoint = endpoints[pendingEndpointId] else {
-                        throw AppAttestError.pendingEnrollmentEndpointUnavailable(pendingEndpointId)
+                    guard case .pending(let pending) = key.state else { throw AppAttestError.invalidServerResponse }
+                    guard let enrollmentEndpoint = endpoints[pending.endpointId] else {
+                        throw AppAttestError.pendingEnrollmentEndpointUnavailable(pending.endpointId)
                     }
                     do {
-                        try await enrollmentEndpoint.attest(keyId: key.keyId, challenge: AppAttestChallenge(challenge: pendingChallenge, registered: false, id: key.pendingChallengeId), attestation: proof)
+                        try await enrollmentEndpoint.attest(keyId: key.keyId,
+                            challenge: AppAttestChallenge(challenge: pending.challenge, registered: false, id: pending.challengeId),
+                            attestation: pending.attestation)
                     } catch let denial as AppAttestBuildRejection {
-                        // A legacy or previous build's proof says nothing about this installation.
-                        // The consumed proof can't be retried. Allow one fresh enrollment.
-                        if !AppAttestKey.sameInstallation(key.pendingBuild, build) {
-                            try await keyStore.save(nil, namespace: namespace)
-                            if attempt == 0 { continue }
-                        } else {
-                            let rejected = key.denied(by: denial.buildPolicyId, now: Date())
-                            try await keyStore.save(rejected, namespace: namespace)
+                        let registered: Bool
+                        if denial.registered { registered = true }
+                        else {
+                            let status = try await enrollmentEndpoint.challenge(keyId: key.keyId, purpose: .assertion)
+                            try checkKeyStatus(status)
+                            registered = status.registered
                         }
-                        throw AppAttestError.server(status: 403, code: "build_not_allowed")
+                        key.state = registered ? .registered : .rejected
+                        try await keyStore.save(key, namespace: namespace)
+                        if !registered { throw AppAttestError.server(status: 403, code: "build_not_allowed") }
                     } catch AppAttestError.server(let status, let code)
                         where attempt == 0 && status == 401 && ["invalid_challenge", "invalid_attestation"].contains(code ?? "") {
-                        // A rejection can race a committed enrollment whose response was lost.
-                        // Reconcile before replacing an already attested hardware key.
-                        let reconciled = try await enrollmentEndpoint.challenge(keyId: key.keyId, purpose: .assertion)
-                        if !reconciled.registered {
-                            let fresh = key.replacement(keyId: try await service.generateKey(), build: build,
-                                                        policyId: nil)
-                            try await keyStore.save(fresh, namespace: namespace)
+                        // Resolve an ambiguous outcome before replacing a hardware key.
+                        let status = try await enrollmentEndpoint.challenge(keyId: key.keyId, purpose: .assertion)
+                        try checkKeyStatus(status)
+                        if !status.registered {
+                            try await keyStore.save(nil, namespace: namespace)
                             continue
                         }
                     }
-                }
-                if !key.registered {
-                    key = AppAttestKey(keyId: key.keyId)
-                    key.registered = true
+                    key.state = .registered
                     try await keyStore.save(key, namespace: namespace)
+                }
+                // A new assertion challenge is required after enrollment or recovery.
+                if purpose == .attestation || !challenge.registered {
                     challenge = try await endpoint.challenge(keyId: key.keyId, purpose: .assertion)
+                    try checkKeyStatus(challenge)
                     guard challenge.registered else { throw AppAttestError.invalidServerResponse }
                 }
+                if challenge.serviceStatus == .receiptExpired { throw AppAttestError.enrollmentRenewalRequired }
                 let assertion = try await service.generateAssertion(key.keyId, clientDataHash: hash(try payload(challenge.challenge)))
                 return AppAttestAssertion(keyId: key.keyId, challenge: challenge.challenge, assertion: assertion, challengeId: challenge.id)
             } catch {
                 if attempt == 0 && invalidKey(error) {
-                    if let key = try await keyStore.load(namespace: namespace) {
-                        let fresh = key.replacement(keyId: try await service.generateKey(), build: build,
-                                                    policyId: nil)
-                        try await keyStore.save(fresh, namespace: namespace)
-                    }
+                    try await keyStore.save(nil, namespace: namespace)
                     continue
                 }
                 throw error
             }
         }
         throw AppAttestError.invalidServerResponse
+    }
+
+    private func checkKeyStatus(_ challenge: AppAttestChallenge) throws {
+        if challenge.keyStatus == .revoked { throw AppAttestError.server(status: 403, code: "key_not_allowed") }
     }
 
     private func hash(_ data: Data) -> Data { Data(SHA256.hash(data: data)) }

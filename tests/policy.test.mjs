@@ -15,7 +15,7 @@ test("Apple's signed 37-byte assertion can set AT without credential data", () =
   const { assertion, payload, publicKey } = assertionFixture;
   const appleAppId = "V8H6LQ9448.io.uebelacker.AppAttestExample";
   const key = { apple_app_id: appleAppId, public_key: publicKey, sign_count: 0, environment: "production" };
-  assert.equal(assertRequest({ appleAppIds: [appleAppId] }, key, assertion, Buffer.from(payload)), 1);
+  assert.deepEqual(assertRequest({ appleAppIds: [appleAppId] }, key, assertion, Buffer.from(payload)), { signCount: 1, buildAllowed: true });
   const { authenticatorData } = decode(Buffer.from(assertion, "base64"));
   assert.equal(authenticatorData.length, 37);
   assert.equal(authenticatorData[32], 0x40);

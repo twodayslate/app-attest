@@ -298,7 +298,7 @@ test("enrollment rejects out-of-window certificates, stale receipts and missing 
   }
 });
 
-test("only a verified enrollment can receive a build policy denial, and the challenge is consumed", async () => {
+test("build denial retains verified enrollment and consumes the challenge", async () => {
   for (const authenticatorExtensions of [
     { required: true }, { allowedBundleVersions: ["42"] }, { allowedValidationCategories: [4] },
   ]) {
@@ -311,11 +311,15 @@ test("only a verified enrollment can receive a build policy denial, and the chal
       assert.equal(rejection.ok, false);
       assert.match(rejection.buildPolicyId, /^[a-f0-9]{64}$/);
       assert.equal(await code(await post(mf, "attest", proof)), "invalid_challenge");
-      assert.equal(await db.prepare("SELECT * FROM app_attest_keys").first(), null);
-      assert.equal(await db.prepare("SELECT * FROM app_attest_evidence").first(), null);
+      assert.ok(await db.prepare("SELECT * FROM app_attest_keys").first());
+      assert.ok(await db.prepare("SELECT * FROM app_attest_evidence").first());
       const next = await post(mf, "challenge", { keyId: proof.keyId, purpose: "attestation" });
       const status = await next.json();
-      assert.equal(status.registered, false);
+      assert.equal(status.registered, true);
+      assert.equal(status.keyStatus, "registered");
+      assert.equal(rejection.registered, true);
+      const shared = await post(mf, "key", { keyId: proof.keyId, audience: "apnw" });
+      assert.equal(shared.status, 200);
       assert.equal(status.buildPolicyId, rejection.buildPolicyId);
     }, fixtureBindings({ authenticatorExtensions }), fixtureTime);
   }
@@ -434,16 +438,19 @@ test("an updated app can use its enrolled key while stale and missing builds are
     await db.prepare("UPDATE app_attest_keys SET sign_count = 17").run();
     const status = await post(mf, "challenge", { purpose: "assertion" });
     assert.equal((await status.json()).registered, true);
+    let counter = 18;
     for (const evidence of [undefined, { validationCategory: 4, bundleVersion: "41" }]) {
-      const stale = await proof(18, "gateway", evidence);
-      assert.equal(await code(await post(mf, "verify", stale)), "invalid_assertion");
+      const stale = await proof(counter++, "gateway", evidence);
+      const denied = await post(mf, "verify", stale);
+      assert.equal(denied.status, 403);
+      assert.equal(await code(denied), "build_not_allowed");
     }
-    assert.equal((await db.prepare("SELECT sign_count FROM app_attest_keys").first()).sign_count, 17);
-    const current = await proof(19, "gateway", { validationCategory: 4, bundleVersion: "42" });
+    assert.equal((await db.prepare("SELECT sign_count FROM app_attest_keys").first()).sign_count, 19);
+    const current = await proof(20, "gateway", { validationCategory: 4, bundleVersion: "42" });
     assert.equal((await post(mf, "verify", current)).status, 200);
     const key = await db.prepare(`SELECT sign_count, bundle_version FROM app_attest_keys
       JOIN app_attest_evidence USING (app_id, key_id)`).first();
-    assert.deepEqual(key, { sign_count: 19, bundle_version: "41" });
+    assert.deepEqual(key, { sign_count: 20, bundle_version: "41" });
   }, fixtureBindings({
     authenticatorExtensions: { required: true, allowedValidationCategories: [4], allowedBundleVersions: ["42"] },
   }));
@@ -471,12 +478,12 @@ test("assertions verify exact payload bytes and use atomic counters shared acros
     assert.equal((await post(mf, "verify", encoded)).status, 200);
     const extension = { apple_bundle_version_01: "42", apple_validation_category_01: Uint8Array.of(4, 0, 0, 0) };
     const wrongCategory = { ...extension, apple_validation_category_01: Uint8Array.of(0, 0, 0, 0) };
-    assert.equal(await code(await post(mf, "verify", await proof(4, "gateway", wrongCategory))), "invalid_assertion");
-    assert.equal((await post(mf, "verify", await proof(4, "gateway", extension, "json"))).status, 200);
-    const concurrent = await Promise.all([proof(5), proof(5, "apnw")]);
+    assert.equal(await code(await post(mf, "verify", await proof(4, "gateway", wrongCategory))), "build_not_allowed");
+    assert.equal((await post(mf, "verify", await proof(5, "gateway", extension, "json"))).status, 200);
+    const concurrent = await Promise.all([proof(6), proof(6, "apnw")]);
     const statuses = await Promise.all(concurrent.map(async (body) => (await post(mf, "verify", body)).status));
     assert.deepEqual(statuses.sort(), [200, 401]);
-    assert.equal((await db.prepare("SELECT sign_count FROM app_attest_keys").first()).sign_count, 5);
+    assert.equal((await db.prepare("SELECT sign_count FROM app_attest_keys").first()).sign_count, 6);
   });
 });
 
@@ -505,7 +512,8 @@ test("development attestations require opt-in and existing registrations can be 
         .bind(keyId, apps.one.appleAppIds[0]).run();
       const response = await post(mf, "challenge", { purpose: "assertion" });
       const challenge = await response.json();
-      assert.equal(challenge.registered, allowDevelopmentEnvironment);
+      assert.equal(challenge.registered, true);
+      assert.equal(challenge.keyStatus, allowDevelopmentEnvironment ? "registered" : "revoked");
       if (!allowDevelopmentEnvironment) {
         assert.equal(await code(await post(mf, "verify", { challenge: challenge.challenge, assertion: "AA==", payload: "test" })), "unknown_key");
       }
@@ -513,6 +521,6 @@ test("development attestations require opt-in and existing registrations can be 
   }
   await withWorker(async (mf, db) => {
     await db.prepare("INSERT INTO app_attest_keys VALUES ('one', ?1, 'REMOVED.com.example.old', 'unused', 'production', 0, CURRENT_TIMESTAMP)").bind(keyId).run();
-    assert.equal((await (await post(mf, "challenge", { purpose: "assertion" })).json()).registered, false);
+    assert.equal((await (await post(mf, "challenge", { purpose: "assertion" })).json()).keyStatus, "revoked");
   });
 });

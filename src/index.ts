@@ -3,7 +3,7 @@ import { readConfig } from "./config.js";
 import { attest, assertRequest, textBindsChallenge, decodeBase64 } from "./apple.js";
 import { AuthStore } from "./store.js";
 import { buildPolicyId } from "./policy.js";
-import { BuildNotAllowed, InvalidProof } from "./proof.js";
+import { InvalidProof } from "./proof.js";
 import type { AppRegistration, Env, Failure, VerificationCode } from "./types.js";
 
 function json(value: object, status = 200): Response {
@@ -116,7 +116,8 @@ async function handle(request: Request, env: Env): Promise<Response> {
     if (body.purpose !== "attestation" && body.purpose !== "assertion") return failure("invalid_request", 400);
     return json({
       ok: true, challenge: await store.challenge(appId, audience, keyId as string, body.purpose),
-      registered: accepted(key, app), expiresIn: 300,
+      registered: key !== null, keyStatus: key === null ? "unknown" : accepted(key, app) ? "registered" : "revoked",
+      expiresIn: 300,
       ...(body.purpose === "attestation" && { buildPolicyId: buildPolicyId(app.authenticatorExtensions) }),
     });
   }
@@ -131,16 +132,14 @@ async function handle(request: Request, env: Env): Promise<Response> {
       if (!(error instanceof InvalidProof)) throw error;
       const consumed = await store.consume(body.challenge, appId, audience, keyId as string, "attestation");
       if (!consumed) return failure("invalid_challenge");
-      if (error instanceof BuildNotAllowed) {
-        // Policy may have changed since the challenge was issued.
-        return json({
-          ok: false, code: "build_not_allowed", buildPolicyId: buildPolicyId(app.authenticatorExtensions),
-        } satisfies Failure, 403);
-      }
       return failure("invalid_attestation");
     }
     const result = await store.enroll(body.challenge, appId, audience, body.attestation, verified);
-    return result === "ok" ? json({ ok: true }) : failure(result);
+    if (result !== "ok") return failure(result);
+    return verified.buildAllowed ? json({ ok: true }) : json({
+      ok: false, code: "build_not_allowed", registered: true,
+      buildPolicyId: buildPolicyId(app.authenticatorExtensions),
+    } satisfies Failure, 403);
   }
 
   if (!key || !accepted(key, app)) return failure("unknown_key");
@@ -151,15 +150,20 @@ async function handle(request: Request, env: Env): Promise<Response> {
     return failure("invalid_assertion", 400);
   }
   if (!await store.consume(body.challenge, appId, audience, keyId as string, "assertion")) return failure("invalid_challenge");
-  let counter;
+  let verified;
   try {
     // readPayload has already matched the challenge prefix for binary data.
     if (payload.text !== null && !textBindsChallenge(payload.text, appId, body.challenge)) return failure("invalid_assertion");
-    counter = assertRequest(app, key, body.assertion, payload.bytes);
+    verified = assertRequest(app, key, body.assertion, payload.bytes);
   } catch { return failure("invalid_assertion"); }
+  const counter = verified.signCount;
   if (!Number.isSafeInteger(counter) || counter <= key.sign_count || !await store.advance(appId, keyId as string, counter)) {
     return failure("invalid_counter");
   }
+  if (!verified.buildAllowed) return json({
+    ok: false, code: "build_not_allowed", registered: true,
+    buildPolicyId: buildPolicyId(app.authenticatorExtensions),
+  } satisfies Failure, 403);
   return json({ ok: true, appId, audience, method: "app_attest", appleAppId: key.apple_app_id, environment: key.environment, signCount: counter });
 }
 

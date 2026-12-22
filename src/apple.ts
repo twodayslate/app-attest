@@ -4,7 +4,7 @@ import { AsnError, Certificate } from "pkijs";
 import { verifyAttestation, verifyAssertion } from "node-app-attest";
 import { allowedExtensions, assertionExtensions, cborOptions, verifyMacPolicy } from "./policy.js";
 import { verifyReceipt } from "./receipt.js";
-import { BuildNotAllowed, InvalidProof } from "./proof.js";
+import { InvalidProof } from "./proof.js";
 import type { AppRegistration } from "./types.js";
 import type { AttestedKey } from "./store.js";
 
@@ -98,9 +98,9 @@ export async function attest(app: AppRegistration, keyId: string, challenge: str
     appleAppId, leaf, clientDataHash, environment: result.environment, now,
     ...(receiptAppIds && { receiptAppIds }),
   });
-  // node-app-attest parses the signed extensions. Apply policy only after all evidence verifies.
-  if (!allowedExtensions(result, authenticatorExtensions, result.environment)) throw new BuildNotAllowed();
-  return { ...result, appleAppId, macPolicyVerified, clientDataHash: clientDataHash.toString("base64") };
+  // Authentic enrollment remains useful when a mutable build allowlist denies access.
+  const buildAllowed = allowedExtensions(result, authenticatorExtensions, result.environment);
+  return { ...result, appleAppId, macPolicyVerified, buildAllowed, clientDataHash: clientDataHash.toString("base64") };
 }
 
 // Callers still construct the payload from the actual request. Check the
@@ -115,15 +115,13 @@ export function textBindsChallenge(payload: string, appId: string, challenge: st
   return !!version && app === appId && embedded === challenge;
 }
 
-export function assertRequest(app: AppRegistration, key: AttestedKey, assertion: string, payload: Buffer): number {
+export function assertRequest(app: AppRegistration, key: AttestedKey, assertion: string, payload: Buffer) {
   const bytes = decodeBase64(assertion);
   const { authenticatorData } = decode<{ authenticatorData: Uint8Array }>(bytes, cborOptions);
   const result = verifyAssertion({
     assertion: bytes, payload, publicKey: key.public_key,
     ...identity(key.apple_app_id), signCount: key.sign_count,
   });
-  if (!allowedExtensions(assertionExtensions(authenticatorData), app.authenticatorExtensions, key.environment)) {
-    throw new InvalidProof("Disallowed app build");
-  }
-  return result.signCount;
+  const buildAllowed = allowedExtensions(assertionExtensions(authenticatorData), app.authenticatorExtensions, key.environment);
+  return { signCount: result.signCount, buildAllowed };
 }

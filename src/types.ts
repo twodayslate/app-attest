@@ -59,8 +59,10 @@ export type VerificationCode =
 export interface Failure {
   ok: false;
   code: VerificationCode;
-  /** Revision that rejected a verified enrollment. Present only for build_not_allowed. */
+  /** Revision that denied a verified proof. Present only for build_not_allowed. */
   buildPolicyId?: string;
+  /** An authentic key is registered even when the proof's build is denied. */
+  registered?: boolean;
 }
 
 export interface VerifiedIdentity {
@@ -94,6 +96,7 @@ export interface ChallengeResponse {
   ok: true;
   challenge: string;
   registered: boolean;
+  keyStatus: "unknown" | "registered" | "revoked";
   expiresIn: number;
   buildPolicyId?: string;
 }

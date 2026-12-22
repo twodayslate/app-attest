@@ -62,38 +62,35 @@ enrollment is still pending, the identity throws
 Server registration loss, an expired pending challenge, or Apple's invalid-key
 error triggers bounded key recovery. Ordinary network failures preserve state.
 
-A 403 `build_not_allowed` clears the consumed proof. If the proof came from a
-previous installation or an older client that didn't record the build, the
-identity allows one fresh enrollment. For a current proof, it saves the denial
-and checks registration on subsequent requests. The default failure policy
-propagates a denial without sending a protected request.
+Enrollment is independent of permission to use a service. The shared Worker
+retains an authentic key even when its build is denied. A verified enrollment
+may return HTTP 403 with `registered: true`. The identity keeps that key and signs
+the operation, whose server applies its current policy to the signed proof.
+Policy changes and app updates therefore reuse the enrollment. Requests denied
+by policy have no protected business effect and are never replayed automatically.
 
-An app or OS version change permits fresh enrollment. The local APFS content
-identifier can also detect executable replacements, such as switching from
-TestFlight to the App Store with unchanged version numbers. Both identifiers
-must be available and different to establish a replacement. The identifier
-stays on the device and has no role in server verification. Registered keys
-remain usable across updates.
+The Keychain record has a versioned enrollment state: created, pending,
+registered, rejected, or requiring replacement. Pending state contains the
+original proof, challenge, and endpoint together. Older records migrate without
+losing a registered key or a complete pending proof. Old consumed proofs without
+usable evidence get one replacement after checking server registration.
 
-When a challenge advertises a different policy revision, the identity allows
-one immediate enrollment attempt. If either of those two revisions rejects it,
-the client waits an hour before trying the alternate revision again. This limit
-survives relaunches and interrupted uploads. A third revision can be tried
-immediately. A challenge matching the rejecting revision stays blocked while
-the installation and policy are known to match.
+Challenges distinguish `keyStatus` from service eligibility. A revoked key stays
+registered and reports a denial without automatic replacement. APNW reports
+`serviceStatus: "receipt_expired"` when a receipt can no longer be refreshed.
+The identity throws `AppAttestError.enrollmentRenewalRequired` and preserves the
+key so Gateway can continue using it.
 
-The retry history belongs to the installation that started the attempt. If the
-app or OS changes before a pending key creates its proof, the new installation
-does not inherit that history. Replacing an expired pending challenge or an
-invalid hardware key retains the history for the same installation, so a later
-denial still starts the one-hour cooldown. Older stored records use the build
-of their pending proof or denial when available. Without that evidence, the
-client allows one fresh attempt.
+For that explicit recovery condition, call `try await identity.resetEnrollment()`.
+The next request enrolls one replacement key, shared by both services. Reset is
+serialized with signed requests. It does not replay a protected operation.
+APNW refreshes usable receipts on the server before expiry.
 
-If the executable identifier or either policy revision is unavailable, the
-client can retry after 24 hours from the denial. Registration checks do not
-restart the timer. Older records without a deadline allow one fresh attempt
-when the comparison is incomplete.
+Older servers that discard policy-denied enrollments remain supported with
+bounded behavior. The identity reconciles registration after a denial. If no
+registration exists, it keeps a rejected state until an explicit reset. Deploy
+the updated shared Worker before rolling out clients. No local executable
+identifier, build fingerprint, policy-pair history, or cooldown is required.
 
 ## Other service adapters
 
@@ -101,11 +98,12 @@ when the comparison is incomplete.
 attestation closures. Challenge adapters return the exact UTF-8 challenge used
 by the shared Worker and may attach a service-specific challenge ID.
 Forward the optional `buildPolicyId` from enrollment challenges. For a 403
-`build_not_allowed`, throw `AppAttestBuildRejection(buildPolicyId: revision)`
-using the revision on the **denial response**. The policy may have changed
-since the challenge. Legacy `AppAttestError.server(status: 403, code: "build_not_allowed")`
-errors still work with the 24-hour fallback. The caller receives the same
-`AppAttestError.server` in either case.
+`build_not_allowed`, throw `AppAttestBuildRejection(buildPolicyId: revision, registered: registered)`
+using the revision on the **denial response** and pass its `registered` field.
+The policy may have changed since the challenge. Legacy `AppAttestError.server(status: 403, code: "build_not_allowed")`
+errors trigger registration reconciliation. A confirmed registration proceeds
+to a signed request. The operation returns its normal HTTP response, including
+any policy denial. An unregistered legacy denial throws `AppAttestError.server`.
 
 ```swift
 let result = try await identity.withAssertion(

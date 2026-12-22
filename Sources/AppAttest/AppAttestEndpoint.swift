@@ -9,15 +9,18 @@ public enum AppAttestError: Error, Equatable {
     case server(status: Int, code: String?)
     case keychain(Int32)
     case pendingEnrollmentEndpointUnavailable(String)
+    case enrollmentRenewalRequired
 }
 
 /// Throw from an enrollment adapter for HTTP 403 build_not_allowed.
 /// The revision comes from the rejection response, which may differ from the challenge.
 public struct AppAttestBuildRejection: Error, Sendable {
     public let buildPolicyId: String?
+    public let registered: Bool
 
-    public init(buildPolicyId: String?) {
+    public init(buildPolicyId: String?, registered: Bool = false) {
         self.buildPolicyId = buildPolicyId?.isEmpty == false ? buildPolicyId : nil
+        self.registered = registered
     }
 }
 
@@ -31,19 +34,33 @@ public enum AppAttestChallengePurpose: String, Sendable {
     case attestation, assertion
 }
 
+public enum AppAttestKeyStatus: String, Codable, Sendable {
+    case unknown, registered, revoked
+}
+
+public enum AppAttestServiceStatus: String, Codable, Sendable {
+    case ready
+    case receiptExpired = "receipt_expired"
+}
+
 public struct AppAttestChallenge: Sendable {
     public let challenge: String
     public let registered: Bool
     public let id: String?
+    public let keyStatus: AppAttestKeyStatus
+    public let serviceStatus: AppAttestServiceStatus?
 
     /// Opaque revision shared by enrollment endpoints for this app.
     public let buildPolicyId: String?
 
-    public init(challenge: String, registered: Bool, id: String? = nil, buildPolicyId: String? = nil) {
+    public init(challenge: String, registered: Bool, id: String? = nil, buildPolicyId: String? = nil,
+                keyStatus: AppAttestKeyStatus? = nil, serviceStatus: AppAttestServiceStatus? = nil) {
         self.challenge = challenge
         self.registered = registered
         self.id = id
         self.buildPolicyId = buildPolicyId
+        self.keyStatus = keyStatus ?? (registered ? .registered : .unknown)
+        self.serviceStatus = serviceStatus
     }
 }
 
@@ -65,7 +82,8 @@ public struct AppAttestEndpoint: Sendable {
     func challenge(keyId: String, purpose: AppAttestChallengePurpose) async throws -> AppAttestChallenge {
         let value = try await challengeHandler(keyId, purpose)
         guard !value.challenge.isEmpty, value.challenge.utf8.count <= 100,
-              !value.challenge.contains("\n"), !value.challenge.contains("\r") else {
+              !value.challenge.contains("\n"), !value.challenge.contains("\r"),
+              value.registered == (value.keyStatus != .unknown) else {
             throw AppAttestError.invalidServerResponse
         }
         return value

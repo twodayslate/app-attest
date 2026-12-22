@@ -180,7 +180,7 @@ app's local permissions before proxying or performing protected actions.
 
 | Path | Additional input | Success |
 | --- | --- | --- |
-| `/v1/challenge` | `keyId`, `purpose` (`attestation` or `assertion`) | `{ok:true, challenge, registered, expiresIn:300}` |
+| `/v1/challenge` | `keyId`, `purpose` (`attestation` or `assertion`) | `{ok:true, challenge, registered, keyStatus, expiresIn:300}` |
 | `/v1/attest` | `keyId`, `challenge`, base64 `attestation` | `{ok:true}` |
 | `/v1/verify` | `keyId`, `challenge`, base64 `assertion`, UTF-8 `payload` | `{ok:true, appId, audience, method:"app_attest", appleAppId, environment}` |
 | `/v1/verify` | `developerKey` instead of proof fields | `{ok:true, appId, audience, method:"developer_key"}` |
@@ -231,9 +231,11 @@ failures. Examples include `unknown_app`, `audience_not_allowed`, `unknown_key`,
 `invalid_developer_key`, and `invalid_counter`. Any non-success must remain a
 failure in an enforced caller; never interpret a 503 as verified identity.
 
-Only a verified enrollment can return HTTP 403 `build_not_allowed`. This means
-the signed build claims failed policy, including when a required claim was
-absent. Forward the status, code and `buildPolicyId` from this response.
+A verified enrollment or assertion can return HTTP 403 `build_not_allowed`.
+The key and verified evidence remain registered. The response includes
+`registered: true` and the rejecting `buildPolicyId`. Forward these fields.
+A policy-denied enrollment commits atomically before the denial is returned.
+Every protected operation still requires an allowed current signed proof.
 Attestation challenges also return `buildPolicyId`, an opaque revision shared
 across audiences. Policy can change between challenge and verification. Record
 the revision on the **denial** and compare it with future challenges. The
@@ -261,29 +263,30 @@ not contact this Worker. Developer credentials do not prove device authenticity.
 ### Enrollment recovery
 
 Keep the key ID, original audience, challenge and attestation together until
-enrollment is confirmed. D1 commits the registration, evidence, verified receipt
-and challenge consumption together. A failed write rolls back all four.
-Unexpected verifier errors return HTTP 503 and leave the challenge available
-for retry until it expires.
+enrollment is confirmed. D1 commits registration, evidence, verified receipt and
+challenge consumption atomically. A failed write rolls back the operation and
+leaves the original proof retryable until its five-minute expiry.
 
-1. After a timeout or 503, request a challenge for the same app and key. If
-   `registered` is true, get an assertion challenge and proceed with that key.
-2. Otherwise retry the **original** attestation through the original audience
-   while its challenge and receipt remain valid. Use bounded backoff. A newly
-   issued challenge cannot replace the one in the proof.
-3. An invalid proof consumes its challenge. After a definitive 401, recheck
-   registration in case another submission committed. If still unregistered and
-   the proof is invalid or expired, restart enrollment with a new key.
-4. A 403 `build_not_allowed` also consumes the challenge. Discard the proof
-   and remember the denial for the installation that made the proof. A previous
-   build or a legacy proof with no build record permits one fresh attempt.
-   Check registration as usual. Allow a retry on a policy change and back off if
-   the same two revisions keep disagreeing. Missing metadata alone does not
-   establish an installation change. See [Swift recovery](docs/swift.md) for
-   retry limits and handling of older servers.
+After an ambiguous result, check shared registration before replacing a key.
+Finish pending enrollment through its original audience. A lost response can be
+recovered through either service once the shared registration exists.
 
-Do not retry a protected business operation automatically. Reconciliation here
-applies only to key enrollment.
+A build policy denial preserves authentic enrollment. Use the existing key for
+future assertions and enforce current policy on every protected operation.
+`registered` reports whether the shared record exists. `keyStatus` distinguishes
+`unknown`, `registered`, and `revoked`. Revocation denies use without causing
+an automatic replacement.
+
+Service-specific receipt freshness is separate. APNW returns
+`serviceStatus: "receipt_expired"` while leaving shared registration intact.
+Its Swift client reports `enrollmentRenewalRequired`. If fresh evidence requires
+a new key, explicitly reset the shared identity and enroll once through either
+service. Both services then reuse the replacement. Ordinary policy changes and
+app updates need no new hardware key.
+
+Never automatically replay a protected business operation. See
+[Swift identity and recovery](docs/swift.md) for persistence, migration and reset
+behavior.
 
 ## Validation
 

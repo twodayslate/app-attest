@@ -1,94 +1,80 @@
 import Foundation
 import Security
 
+/// Enrollment facts are persisted independently of service authorization policy.
 public struct AppAttestKey: Codable, Sendable {
+    public struct PendingEnrollment: Codable, Sendable {
+        public let attestation: Data
+        public let challenge: String
+        public let challengeId: String?
+        public let endpointId: String
+    }
+
+    public enum State: Codable, Sendable {
+        case created
+        case pending(PendingEnrollment)
+        case registered
+        // A consumed proof from an older server needs explicit renewal.
+        case rejected
+        // Legacy records can have an attested key without a reusable proof.
+        case needsReplacement
+    }
+
     public var keyId: String
-    public var registered = false
-    public var pendingAttestation: Data?
-    public var pendingChallenge: String?
-    public var pendingChallengeId: String?
-    public var pendingEndpointId: String?
-    public var pendingBuild: String?
-    public var rejectedBuild: String?
-    public var rejectedPolicyId: String?
-    /// Fallback deadline when the client cannot compare installation or policy metadata.
-    public var rejectionExpiresAt: Date?
-
-    // Keep the reason for a replacement through a pending upload and process restart.
-    struct PolicyRetry: Codable, Sendable {
-        let previous: String
-        let advertised: String
-        var build: String?
-        var retryAfter: Date?
-    }
-    var policyRetry: PolicyRetry?
-
-    // Only two known, different executable identifiers establish a replacement.
-    // The final component of the stored build is the APFS identifier or "unknown".
-    static func sameInstallation(_ recorded: String?, _ current: String) -> Bool {
-        guard let recorded else { return false }
-        if recorded == current { return true }
-        guard recorded.hasSuffix("/unknown") || current.hasSuffix("/unknown"),
-              let lhs = recorded.lastIndex(of: "/"), let rhs = current.lastIndex(of: "/") else { return false }
-        return recorded[..<lhs] == current[..<rhs]
+    public var state: State
+    public var registered: Bool {
+        if case .registered = state { return true }
+        return false
     }
 
-    func deniesEnrollment(build: String, policyId: String?, now: Date) -> Bool {
-        guard let rejectedBuild, Self.sameInstallation(rejectedBuild, build) else { return false }
-        if let rejectedPolicyId, let policyId, rejectedPolicyId != policyId {
-            // One immediate attempt can confirm a rollback. If that attempt was denied,
-            // pause only this pair of revisions, leaving genuinely new policies eligible.
-            guard let retry = policyRetry, let retryAfter = retry.retryAfter else { return false }
-            return now < retryAfter && (policyId == retry.advertised || policyId == retry.previous)
-        }
-        if rejectedPolicyId == nil || policyId == nil ||
-            rejectedBuild.hasSuffix("/unknown") || build.hasSuffix("/unknown") {
-            // Older records without a deadline get one opportunity to refresh.
-            return rejectionExpiresAt.map { now < $0 } ?? false
-        }
-        return true
+    public init(keyId: String, state: State = .created) {
+        self.keyId = keyId
+        self.state = state
     }
 
-    func replacement(keyId: String, build: String, policyId: String?) -> AppAttestKey {
-        var fresh = AppAttestKey(keyId: keyId)
-        if Self.sameInstallation(rejectedBuild, build), let previous = rejectedPolicyId,
-           let policyId, previous != policyId {
-            fresh.policyRetry = PolicyRetry(previous: previous, advertised: policyId, build: build)
+    private enum CodingKeys: String, CodingKey {
+        case schemaVersion, keyId, state, registered, pendingAttestation, pendingChallenge
+        case pendingChallengeId, pendingEndpointId, rejectedBuild
+    }
+
+    public init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        keyId = try values.decode(String.self, forKey: .keyId)
+        if let version = try values.decodeIfPresent(Int.self, forKey: .schemaVersion) {
+            guard version == 2 else {
+                throw DecodingError.dataCorruptedError(forKey: .schemaVersion, in: values,
+                                                       debugDescription: "Unsupported enrollment schema")
+            }
+            state = try values.decode(State.self, forKey: .state)
+        } else if try values.decodeIfPresent(Bool.self, forKey: .registered) == true {
+            state = .registered
+        } else if let proof = try values.decodeIfPresent(Data.self, forKey: .pendingAttestation),
+                  let challenge = try values.decodeIfPresent(String.self, forKey: .pendingChallenge),
+                  let endpoint = try values.decodeIfPresent(String.self, forKey: .pendingEndpointId) {
+            state = .pending(PendingEnrollment(attestation: proof, challenge: challenge,
+                             challengeId: try values.decodeIfPresent(String.self, forKey: .pendingChallengeId),
+                             endpointId: endpoint))
+        } else if values.contains(.pendingAttestation) || values.contains(.rejectedBuild) {
+            state = .needsReplacement
         } else {
-            fresh.policyRetry = retry(for: build)
+            state = .created
         }
-        return fresh
     }
 
-    mutating func beginEnrollment(build: String) {
-        // Scope legacy records before pendingBuild is replaced by the new proof's build.
-        policyRetry = retry(for: build)
-        pendingBuild = build
-    }
-
-    private func retry(for build: String) -> PolicyRetry? {
-        guard var retry = policyRetry,
-              let recordedBuild = retry.build ?? pendingBuild ?? rejectedBuild,
-              Self.sameInstallation(recordedBuild, build) else { return nil }
-        retry.build = recordedBuild
-        return retry
-    }
-
-    func denied(by policyId: String?, now: Date) -> AppAttestKey {
-        var denied = AppAttestKey(keyId: keyId)
-        denied.rejectedBuild = pendingBuild
-        denied.rejectedPolicyId = policyId
-        // A later challenge or launch may lack metadata available at rejection time.
-        denied.rejectionExpiresAt = now.addingTimeInterval(24 * 60 * 60)
-        if let pendingBuild, var retry = retry(for: pendingBuild),
-           policyId == retry.previous || policyId == retry.advertised {
-            retry.retryAfter = now.addingTimeInterval(60 * 60)
-            denied.policyRetry = retry
+    public func encode(to encoder: Encoder) throws {
+        var values = encoder.container(keyedBy: CodingKeys.self)
+        try values.encode(2, forKey: .schemaVersion)
+        try values.encode(keyId, forKey: .keyId)
+        try values.encode(state, forKey: .state)
+        // Keep the previous wire fields readable during an app-version rollback.
+        try values.encode(registered, forKey: .registered)
+        if case .pending(let pending) = state {
+            try values.encode(pending.attestation, forKey: .pendingAttestation)
+            try values.encode(pending.challenge, forKey: .pendingChallenge)
+            try values.encodeIfPresent(pending.challengeId, forKey: .pendingChallengeId)
+            try values.encode(pending.endpointId, forKey: .pendingEndpointId)
         }
-        return denied
     }
-
-    public init(keyId: String) { self.keyId = keyId }
 }
 
 public protocol AppAttestKeyStore: Sendable {
