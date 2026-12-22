@@ -34,6 +34,8 @@ export interface VerificationRequest extends AppAttestContext {
   assertion?: string;
   /** The exact client data hashed by the app before calling generateAssertion. */
   payload?: string;
+  /** Exact binary client data, mutually exclusive with payload. */
+  payloadBase64?: string;
 }
 
 export type VerificationCode =
@@ -54,6 +56,24 @@ export interface VerifiedIdentity {
   method: "app_attest" | "developer_key";
   appleAppId?: string;
   environment?: "production" | "development";
+  signCount?: number;
+}
+
+export interface KeyRequest extends AppAttestContext { keyId: string }
+
+export interface EnrollmentEvidence {
+  attestation: string;
+  client_data_hash: string;
+  attested_at: number;
+}
+
+export interface KeyResponse extends AppAttestContext {
+  ok: true;
+  appleAppId: string;
+  publicKey: string;
+  environment: "production" | "development";
+  signCount: number;
+  evidence: EnrollmentEvidence | null;
 }
 
 export interface ChallengeResponse {
