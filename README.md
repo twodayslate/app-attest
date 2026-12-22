@@ -10,9 +10,6 @@ Requires Node 24+ for development and the Workers `nodejs_compat` flag at runtim
 
 ## Configuration
 
-The repository also provides the `AppAttest` Swift package for one persistent
-identity shared by gateway and APNW. See [Swift identity and recovery](docs/swift.md).
-
 Set `APP_ATTEST_APPS` to a JSON object keyed by your logical app identifiers:
 
 ```json
@@ -166,7 +163,7 @@ Use `audience: "gateway"` for gateway. APNW can bind to the same service and use
 its own request format and permissions. No gateway-specific host, routing header,
 or service policy is required by this Worker. The gateway exposes enrollment
 endpoints to Swift clients and constructs their canonical request payload itself.
-The Swift package does not need the shared Worker's address or audience.
+Swift clients do not need the shared Worker's address or audience.
 
 The binding API is HTTP JSON so callers do not need a runtime SDK. TypeScript
 interfaces are exported as `@twodayslate/app-attest/types` when installed from
@@ -284,9 +281,15 @@ a new key, explicitly reset the shared identity and enroll once through either
 service. Both services then reuse the replacement. Ordinary policy changes and
 app updates need no new hardware key.
 
-Never automatically replay a protected business operation. See
-[Swift identity and recovery](docs/swift.md) for persistence, migration and reset
-behavior.
+Never automatically replay a protected business operation. The on-device
+implementation lives in [SwiftGateway](https://github.com/twodayslate/gateway-swift),
+which includes the identity shared by Gateway and APNW. See its
+[identity and recovery documentation](https://github.com/twodayslate/gateway-swift/blob/main/docs/app-attest.md)
+for persistence and reset behavior. This repository contains only the Worker
+service. Clients and services integrate through the versioned `/v1` HTTP API;
+Swift package releases do not need to track Worker commits. Keep `/v1` request
+and response semantics backwards compatible, and introduce a new API version
+for breaking changes.
 
 ## Validation
 
