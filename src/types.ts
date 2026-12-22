@@ -59,6 +59,8 @@ export type VerificationCode =
 export interface Failure {
   ok: false;
   code: VerificationCode;
+  /** Revision that rejected a verified enrollment. Present only for build_not_allowed. */
+  buildPolicyId?: string;
 }
 
 export interface VerifiedIdentity {

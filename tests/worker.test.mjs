@@ -306,14 +306,43 @@ test("only a verified enrollment can receive a build policy denial, and the chal
       const proof = await seedEnrollment(db, fixtureTime);
       const denied = await post(mf, "attest", proof);
       assert.equal(denied.status, 403);
-      assert.deepEqual(await denied.json(), { ok: false, code: "build_not_allowed" });
+      const rejection = await denied.json();
+      assert.equal(rejection.code, "build_not_allowed");
+      assert.equal(rejection.ok, false);
+      assert.match(rejection.buildPolicyId, /^[a-f0-9]{64}$/);
       assert.equal(await code(await post(mf, "attest", proof)), "invalid_challenge");
       assert.equal(await db.prepare("SELECT * FROM app_attest_keys").first(), null);
       assert.equal(await db.prepare("SELECT * FROM app_attest_evidence").first(), null);
       const next = await post(mf, "challenge", { keyId: proof.keyId, purpose: "attestation" });
-      assert.equal((await next.json()).registered, false);
+      const status = await next.json();
+      assert.equal(status.registered, false);
+      assert.equal(status.buildPolicyId, rejection.buildPolicyId);
     }, fixtureBindings({ authenticatorExtensions }), fixtureTime);
   }
+});
+
+test("build denial identifies the policy at verification even when challenge policy rolls back", async (t) => {
+  await withWorker(async (mf, db) => {
+    const proof = await seedEnrollment(db, fixtureTime);
+    const challenge = { keyId: proof.keyId, purpose: "attestation" };
+    const current = async () => (await (await post(mf, "challenge", challenge)).json()).buildPolicyId;
+    const original = await current();
+    // Use the same D1 database across two Worker configurations.
+    const strict = { DB: db, ...fixtureBindings({ authenticatorExtensions: { required: true } }) };
+    const request = (route, data) => new Request(`https://app-attest/v1/${route}`, {
+      method: "POST", body: JSON.stringify({ appId: "one", audience: "gateway", ...data }),
+    });
+    const clock = t.mock.method(Date, "now", () => fixtureTime);
+    try {
+      const denied = await worker.fetch(request("attest", proof), strict);
+      assert.equal(denied.status, 403);
+      const { buildPolicyId } = await denied.json();
+      const active = await worker.fetch(request("challenge", challenge), strict);
+      assert.equal(buildPolicyId, (await active.json()).buildPolicyId);
+      assert.notEqual(buildPolicyId, original);
+    } finally { clock.mock.restore(); }
+    assert.equal(await current(), original);
+  }, fixtureBindings(), fixtureTime);
 });
 
 test("enrollment policy IDs survive audience and ordering changes and reflect policy changes", async () => {

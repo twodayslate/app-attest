@@ -131,7 +131,13 @@ async function handle(request: Request, env: Env): Promise<Response> {
       if (!(error instanceof InvalidProof)) throw error;
       const consumed = await store.consume(body.challenge, appId, audience, keyId as string, "attestation");
       if (!consumed) return failure("invalid_challenge");
-      return error instanceof BuildNotAllowed ? failure("build_not_allowed", 403) : failure("invalid_attestation");
+      if (error instanceof BuildNotAllowed) {
+        // Policy may have changed since the challenge was issued.
+        return json({
+          ok: false, code: "build_not_allowed", buildPolicyId: buildPolicyId(app.authenticatorExtensions),
+        } satisfies Failure, 403);
+      }
+      return failure("invalid_attestation");
     }
     const result = await store.enroll(body.challenge, appId, audience, body.attestation, verified);
     return result === "ok" ? json({ ok: true }) : failure(result);

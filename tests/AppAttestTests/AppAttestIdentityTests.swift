@@ -71,6 +71,7 @@ private actor Backend {
         }
         if denyBuild {
             challenges[challenge.challenge] = nil
+            if let buildPolicyId { throw AppAttestBuildRejection(buildPolicyId: buildPolicyId) }
             throw AppAttestError.server(status: 403, code: "build_not_allowed")
         }
         registered.insert(keyId)
@@ -161,6 +162,129 @@ final class AppAttestIdentityTests: XCTestCase {
         _ = try await send(updated, endpoint(backend, "gateway"), backend)
         let counts = await device.counts()
         XCTAssertEqual(counts, [2, 2, 1])
+    }
+
+    func testLegacyPendingProofCanRecoverOnCurrentBuild() async throws {
+        let device = Device(), store = MemoryStore(), backend = Backend()
+        let keyId = await device.generateKey()
+        let pending = await backend.challenge(keyId: keyId, purpose: .attestation, audience: "gateway")
+        let service = endpoint(backend, "gateway")
+        // The previous release saved no pendingBuild. Its proof is still live at launch.
+        let legacy: [String: Any] = [
+            "keyId": keyId, "registered": false, "pendingChallenge": pending.challenge,
+            "pendingChallengeId": try XCTUnwrap(pending.id), "pendingEndpointId": service.id,
+            "pendingAttestation": Data("old proof".utf8).base64EncodedString(),
+        ]
+        let key = try JSONDecoder().decode(AppAttestKey.self, from: JSONSerialization.data(withJSONObject: legacy))
+        await store.save(key, namespace: "v1:4:prod:one")
+        await backend.setPolicy("only-42", deny: false)
+        let adapter = AppAttestEndpoint(id: service.id, challenge: { key, purpose in
+            try await service.challenge(keyId: key, purpose: purpose)
+        }, attest: { key, challenge, proof in
+            if proof == Data("old proof".utf8) {
+                throw AppAttestBuildRejection(buildPolicyId: "only-42")
+            }
+            try await service.attest(keyId: key, challenge: challenge, attestation: proof)
+        })
+        let client = try AppAttestIdentity(appId: "one", scope: "prod", service: device, keyStore: store, build: "42")
+        let enrolled = try await send(client, adapter, backend)
+        XCTAssertNotEqual(enrolled, keyId)
+        let counts = await device.counts(), sends = await backend.sends()
+        XCTAssertEqual(counts, [2, 1, 1])
+        XCTAssertEqual(sends, 1)
+    }
+
+    func testPreviousBuildAndCurrentBuildDeniedOnlyReplaceOnce() async throws {
+        let device = Device(), store = MemoryStore(), backend = Backend()
+        let original = try AppAttestIdentity(appId: "one", scope: "prod", service: device, keyStore: store, build: "41")
+        await backend.configure(failBefore: true)
+        do {
+            _ = try await send(original, endpoint(backend, "gateway"), backend)
+            XCTFail("Expected interrupted enrollment")
+        } catch let error as URLError { XCTAssertEqual(error.code, .notConnectedToInternet) }
+        await backend.setPolicy("strict", deny: true)
+        for _ in 0..<3 {
+            let client = try AppAttestIdentity(appId: "one", scope: "prod", service: device, keyStore: store, build: "42")
+            do {
+                _ = try await send(client, endpoint(backend, "gateway"), backend)
+                XCTFail("Expected denial")
+            } catch AppAttestError.server(status: 403, code: "build_not_allowed") {}
+        }
+        let counts = await device.counts(), sends = await backend.sends()
+        XCTAssertEqual(counts, [2, 2, 0])
+        XCTAssertEqual(sends, 0)
+    }
+
+    func testDenialUsesVerificationPolicyAcrossRollbackAndRelaunch() async throws {
+        let device = Device(), store = MemoryStore(), backend = Backend()
+        await backend.setPolicy("A", deny: false)
+        let first = try AppAttestIdentity(appId: "one", scope: "prod", service: device, keyStore: store)
+        let rollout = AppAttestEndpoint(id: "gateway", challenge: { key, purpose in
+            await backend.challenge(keyId: key, purpose: purpose, audience: "gateway")
+        }, attest: { key, challenge, _ in
+            await backend.setPolicy("B", deny: true)
+            try await backend.attest(keyId: key, challenge: challenge, audience: "gateway")
+        })
+        do {
+            _ = try await send(first, rollout, backend)
+            XCTFail("Expected policy B to reject enrollment")
+        } catch AppAttestError.server(status: 403, code: "build_not_allowed") {}
+        let rejected = await store.keys.values.first
+        XCTAssertEqual(rejected?.rejectedPolicyId, "B")
+        await backend.setPolicy("A", deny: false)
+        let next = try AppAttestIdentity(appId: "one", scope: "prod", service: device, keyStore: store)
+        _ = try await send(next, endpoint(backend, "apnw"), backend)
+        let counts = await device.counts()
+        XCTAssertEqual(counts, [2, 2, 1])
+    }
+
+    func testSameVersionDistributionChangeReconsidersDenialButPreservesRegisteredKey() async throws {
+        let device = Device(), store = MemoryStore(), backend = Backend()
+        func client(_ executableId: Int64) throws -> AppAttestIdentity {
+            try AppAttestIdentity(appId: "one", scope: "prod", service: device, keyStore: store,
+                                  build: "1.0/42/26.1.0", executableId: executableId)
+        }
+        await backend.setPolicy("app-store-only", deny: true)
+        for _ in 0..<2 {
+            do {
+                _ = try await send(client(1), endpoint(backend, "gateway"), backend)
+                XCTFail("Expected a TestFlight denial")
+            } catch AppAttestError.server(status: 403, code: "build_not_allowed") {}
+        }
+        let denied = await store.keys.values.first
+        XCTAssertNil(denied?.rejectionExpiresAt)
+        await backend.setPolicy("app-store-only", deny: false)
+        let key = try await send(client(2), endpoint(backend, "gateway"), backend)
+        let retained = try await send(client(3), endpoint(backend, "apnw"), backend)
+        XCTAssertEqual(key, retained)
+        let counts = await device.counts()
+        XCTAssertEqual(counts, [2, 2, 2])
+    }
+
+    func testIncompleteDenialMetadataAllowsBoundedRecovery() async throws {
+        for missingRevision in [true, false] {
+            let device = Device(), store = MemoryStore(), backend = Backend()
+            let client = try AppAttestIdentity(appId: "one", scope: "prod", service: device, keyStore: store,
+                                               build: "42", executableId: missingRevision ? 1 : nil)
+            await backend.setPolicy(missingRevision ? nil : "store-only", deny: true)
+            for _ in 0..<3 {
+                do {
+                    _ = try await send(client, endpoint(backend, "gateway"), backend)
+                    XCTFail("Expected a denial")
+                } catch AppAttestError.server(status: 403, code: "build_not_allowed") {}
+            }
+            let entries = await store.keys
+            let (namespace, saved) = try XCTUnwrap(entries.first)
+            let expiry = try XCTUnwrap(saved.rejectionExpiresAt)
+            XCTAssertEqual(expiry.timeIntervalSinceNow, 86_400, accuracy: 10)
+            var expired = saved
+            expired.rejectionExpiresAt = .distantPast
+            await store.save(expired, namespace: namespace)
+            await backend.setPolicy(missingRevision ? nil : "store-only", deny: false)
+            _ = try await send(client, endpoint(backend, "gateway"), backend)
+            let counts = await device.counts()
+            XCTAssertEqual(counts, [2, 2, 1])
+        }
     }
 
     func testOneEnrollmentAcrossGatewayAndAPNWWithDifferentChallenges() async throws {

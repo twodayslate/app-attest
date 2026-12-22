@@ -62,19 +62,30 @@ enrollment is still pending, the identity throws
 Server registration loss, an expired pending challenge, or Apple's invalid-key
 error triggers bounded key recovery. Ordinary network failures preserve state.
 
-A 403 `build_not_allowed` clears the consumed proof and records the denial in
-the key store. Subsequent requests check registration, but skip key generation
-and attestation until the app version, OS version, or server policy changes.
-The default failure policy propagates the error without sending a request.
+A 403 `build_not_allowed` clears the consumed proof. If the proof came from a
+previous installation or an older client that didn't record the build, the
+identity allows one fresh enrollment. For a current proof, it saves the denial
+and checks registration on subsequent requests. The default failure policy
+propagates a denial without sending a protected request.
+
+A change to the app version, OS, executable or server policy permits a new
+enrollment. The local APFS content identifier helps detect a replacement such
+as a TestFlight-to-App Store transition with unchanged version numbers. It stays
+on the device, has no role in server verification, and leaves registered keys
+alone. If the executable identifier or rejecting policy revision is unavailable,
+a denial expires after 24 hours. The next request can then try once more.
 
 ## Other service adapters
 
 `AppAttestEndpoint` takes a stable endpoint ID and asynchronous challenge and
 attestation closures. Challenge adapters return the exact UTF-8 challenge used
 by the shared Worker and may attach a service-specific challenge ID.
-Forward the optional `buildPolicyId` from enrollment challenges and map a
-build denial to `AppAttestError.server(status: 403, code: "build_not_allowed")`.
-Without a revision the client cannot detect a server-only policy change.
+Forward the optional `buildPolicyId` from enrollment challenges. For a 403
+`build_not_allowed`, throw `AppAttestBuildRejection(buildPolicyId: revision)`
+using the revision on the **denial response**. The policy may have changed
+since the challenge. Legacy `AppAttestError.server(status: 403, code: "build_not_allowed")`
+errors still work with the 24-hour fallback. The caller receives the same
+`AppAttestError.server` in either case.
 
 ```swift
 let result = try await identity.withAssertion(

@@ -11,6 +11,14 @@ public struct AppAttestKey: Codable, Sendable {
     public var pendingBuild: String?
     public var rejectedBuild: String?
     public var rejectedPolicyId: String?
+    public var rejectionExpiresAt: Date?
+
+    func deniesEnrollment(build: String, policyId: String?, now: Date) -> Bool {
+        guard rejectedBuild == build else { return false }
+        if let rejectionExpiresAt, now >= rejectionExpiresAt { return false }
+        if let rejectedPolicyId, let policyId { return rejectedPolicyId == policyId }
+        return true
+    }
 
     public init(keyId: String) { self.keyId = keyId }
 }

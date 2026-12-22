@@ -233,9 +233,11 @@ failure in an enforced caller; never interpret a 503 as verified identity.
 
 Only a verified enrollment can return HTTP 403 `build_not_allowed`. This means
 the signed build claims failed policy, including when a required claim was
-absent. Forward this status and code unchanged. Attestation challenges also
-return `buildPolicyId`, an opaque revision shared across audiences. Pass it
-through to clients so they can detect policy changes. It grants no access.
+absent. Forward the status, code and `buildPolicyId` from this response.
+Attestation challenges also return `buildPolicyId`, an opaque revision shared
+across audiences. Policy can change between challenge and verification. Record
+the revision on the **denial** and compare it with future challenges. The
+revision grants no access.
 
 ## State and rollout
 
@@ -273,8 +275,10 @@ for retry until it expires.
    registration in case another submission committed. If still unregistered and
    the proof is invalid or expired, restart enrollment with a new key.
 4. A 403 `build_not_allowed` also consumes the challenge. Discard the proof
-   and remember the denial across launches. Check registration as usual, but
-   wait for the app, OS, or build policy to change before replacing the key.
+   and remember the denial for the installation that made the proof. For a
+   previous or unknown installation, allow one fresh enrollment. Otherwise
+   check registration as usual and wait for the installation, OS or build policy
+   to change. See [Swift recovery](docs/swift.md) for older adapter behavior.
 
 Do not retry a protected business operation automatically. Reconciliation here
 applies only to key enrollment.

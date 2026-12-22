@@ -11,6 +11,16 @@ public enum AppAttestError: Error, Equatable {
     case pendingEnrollmentEndpointUnavailable(String)
 }
 
+/// Throw from an enrollment adapter for HTTP 403 build_not_allowed.
+/// The revision comes from the rejection response, which may differ from the challenge.
+public struct AppAttestBuildRejection: Error, Sendable {
+    public let buildPolicyId: String?
+
+    public init(buildPolicyId: String?) {
+        self.buildPolicyId = buildPolicyId?.isEmpty == false ? buildPolicyId : nil
+    }
+}
+
 public enum AppAttestFailurePolicy: Sendable {
     case fail
     /// Calls the send closure without a proof when authentication preparation fails.
@@ -62,7 +72,12 @@ public struct AppAttestEndpoint: Sendable {
     }
 
     func attest(keyId: String, challenge: AppAttestChallenge, attestation: Data) async throws {
-        try await attestationHandler(keyId, challenge, attestation)
+        do {
+            try await attestationHandler(keyId, challenge, attestation)
+        } catch AppAttestError.server(status: 403, code: "build_not_allowed") {
+            // Older adapters carry only the status and code.
+            throw AppAttestBuildRejection(buildPolicyId: nil)
+        }
     }
 }
 
