@@ -10,6 +10,9 @@ Requires Node 24+ for development and the Workers `nodejs_compat` flag at runtim
 
 ## Configuration
 
+The repository also provides the `AppAttest` Swift package for one persistent
+identity shared by gateway and APNW. See [Swift identity and recovery](docs/swift.md).
+
 Set `APP_ATTEST_APPS` to a JSON object keyed by your logical app identifiers:
 
 ```json
@@ -124,6 +127,30 @@ app's local permissions before proxying or performing protected actions.
 | `/v1/attest` | `keyId`, `challenge`, base64 `attestation` | `{ok:true}` |
 | `/v1/verify` | `keyId`, `challenge`, base64 `assertion`, UTF-8 `payload` | `{ok:true, appId, audience, method:"app_attest", appleAppId, environment}` |
 | `/v1/verify` | `developerKey` instead of proof fields | `{ok:true, appId, audience, method:"developer_key"}` |
+| `/v1/key` | `keyId` | `{ok:true, appId, audience, appleAppId, environment, publicKey, signCount, evidence}` |
+| `/v1/migrate-key` | `keyId`, `appleAppId`, PEM `publicKey`, `environment`, `signCount` | `{ok:true}` |
+| `/v1/health` | none | `{ok:true}` after configuration and D1 readiness checks |
+
+Proof verification also returns `signCount`. For binary client data, supply
+canonical base64 `payloadBase64` instead of `payload`. The Worker verifies those
+exact bytes without a UTF-8 conversion. Supplying both forms is rejected.
+
+`/v1/key` exposes the public key and original enrollment evidence only through
+the private binding, within the app's allowed audiences. Evidence contains
+`attestation` and `client_data_hash` as base64 plus the trusted enrollment time
+`attested_at` in Unix milliseconds. A service such as APNW can apply its own
+distribution and fraud policy to an enrollment made through gateway. Evidence is
+stored atomically with enrollment; preexisting/imported keys may have `null`
+evidence. Do not log it or expose it through a public wrapper.
+
+`/v1/migrate-key` is available only to audiences explicitly listed in the app's
+optional `migrationAudiences` array, such as `["apnw"]`. A caller must provide
+material from its previously verified server-side records, never an HTTP client.
+Only a P-256 public key and an allowed Apple identity/environment are accepted.
+Imports never lower the counter or replace existing identity/key material.
+Omit this permission for fresh deployments, and retain it while dormant legacy
+installations still need migration. `/v1/health` is private and checks service
+configuration and database access without authenticating an app.
 
 `keyId` is Apple's canonical base64 identifier for a 32-byte key. The device
 passes SHA-256 of the challenge's UTF-8 bytes to `attestKey`. For assertions it

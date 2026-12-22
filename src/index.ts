@@ -1,4 +1,4 @@
-import { createHash, timingSafeEqual } from "node:crypto";
+import { createHash, createPublicKey, timingSafeEqual } from "node:crypto";
 import { readConfig } from "./config";
 import { attest, assertRequest, decodeBase64 } from "./apple";
 import { AuthStore } from "./store";
@@ -30,12 +30,16 @@ function accepted(key: Awaited<ReturnType<AuthStore["key"]>>, app: AppRegistrati
 
 async function handle(request: Request, env: Env): Promise<Response> {
   const operation = new URL(request.url).pathname;
-  if (request.method !== "POST" || !["/v1/challenge", "/v1/attest", "/v1/verify"].includes(operation)) {
+  if (request.method !== "POST" || !["/v1/challenge", "/v1/attest", "/v1/verify", "/v1/key", "/v1/migrate-key", "/v1/health"].includes(operation)) {
     return new Response("Not found", { status: 404 });
   }
   let config;
   try { config = readConfig(env); }
   catch { return failure("auth_configuration_invalid", 503); }
+  if (operation === "/v1/health") {
+    await env.DB.prepare("SELECT 1").first();
+    return json({ ok: true });
+  }
 
   let body: Record<string, unknown>;
   try {
@@ -68,6 +72,28 @@ async function handle(request: Request, env: Env): Promise<Response> {
   } catch { return failure(operation === "/v1/verify" ? "invalid_assertion" : "invalid_request", 400); }
 
   const key = await store.key(appId, keyId as string);
+  if (operation === "/v1/key") {
+    if (!accepted(key, app) || !key) return failure("unknown_key");
+    return json({ ok: true, appId, audience, appleAppId: key.apple_app_id, environment: key.environment,
+      publicKey: key.public_key, signCount: key.sign_count, evidence: await store.evidence(appId, keyId as string) });
+  }
+  if (operation === "/v1/migrate-key") {
+    if (!app.migrationAudiences?.includes(audience)) return failure("audience_not_allowed");
+    if (typeof body.appleAppId !== "string" || !app.appleAppIds.includes(body.appleAppId) ||
+      (body.environment !== "production" && !(body.environment === "development" && app.allowDevelopmentEnvironment)) ||
+      typeof body.signCount !== "number" || !Number.isInteger(body.signCount) || body.signCount < 0 || body.signCount > 0xffffffff ||
+      typeof body.publicKey !== "string" || body.publicKey.length > 4096) return failure("invalid_request", 400);
+    let publicKey;
+    try {
+      const parsed = createPublicKey(body.publicKey);
+      if (parsed.asymmetricKeyType !== "ec" || parsed.asymmetricKeyDetails?.namedCurve !== "prime256v1") throw new Error("Invalid key");
+      publicKey = parsed.export({ format: "pem", type: "spki" }).toString();
+    } catch { return failure("invalid_request", 400); }
+    if (!await store.migrate(appId, keyId as string, body.appleAppId, publicKey, body.environment as string, body.signCount)) {
+      return failure("invalid_attestation");
+    }
+    return json({ ok: true });
+  }
   if (operation === "/v1/challenge") {
     if (body.purpose !== "attestation" && body.purpose !== "assertion") return failure("invalid_request", 400);
     return json({
@@ -83,22 +109,33 @@ async function handle(request: Request, env: Env): Promise<Response> {
     let verified;
     try { verified = await attest(app, keyId as string, body.challenge, body.attestation); }
     catch { return failure("invalid_attestation"); }
-    await store.register(appId, keyId as string, verified.appleAppId, verified.publicKey, verified.environment);
+    if (!await store.register(appId, keyId as string, verified.appleAppId, verified.publicKey, verified.environment,
+      body.attestation, createHash("sha256").update(body.challenge).digest("base64"))) return failure("invalid_attestation");
     return json({ ok: true });
   }
 
   if (!key || !accepted(key, app)) return failure("unknown_key");
-  if (typeof body.assertion !== "string" || typeof body.payload !== "string" || body.payload.length > 64_000) {
+  let payload: Buffer;
+  try {
+    if (body.payloadBase64 !== undefined) {
+      if (body.payload !== undefined || typeof body.payloadBase64 !== "string") throw new Error("Invalid payload");
+      payload = decodeBase64(body.payloadBase64);
+    } else {
+      if (typeof body.payload !== "string" || body.payload.length > 64_000) throw new Error("Invalid payload");
+      payload = Buffer.from(body.payload, "utf8");
+    }
+  } catch { return failure("invalid_assertion", 400); }
+  if (typeof body.assertion !== "string") {
     return failure("invalid_assertion", 400);
   }
   if (!await store.consume(body.challenge, appId, audience, keyId as string, "assertion")) return failure("invalid_challenge");
   let counter;
-  try { counter = await assertRequest(key, body.assertion, Buffer.from(body.payload, "utf8")); }
+  try { counter = await assertRequest(key, body.assertion, payload); }
   catch { return failure("invalid_assertion"); }
   if (!Number.isSafeInteger(counter) || counter <= key.sign_count || !await store.advance(appId, keyId as string, counter)) {
     return failure("invalid_counter");
   }
-  return json({ ok: true, appId, audience, method: "app_attest", appleAppId: key.apple_app_id, environment: key.environment });
+  return json({ ok: true, appId, audience, method: "app_attest", appleAppId: key.apple_app_id, environment: key.environment, signCount: counter });
 }
 
 // No public routes or workers.dev endpoint are configured. Call only through a service binding.

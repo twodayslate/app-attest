@@ -1,3 +1,5 @@
+import type { EnrollmentEvidence } from "./types";
+
 export type ChallengePurpose = "attestation" | "assertion";
 
 export interface AttestedKey {
@@ -35,10 +37,36 @@ export class AuthStore {
       .bind(appId, keyId).first<AttestedKey>();
   }
 
-  async register(appId: string, keyId: string, appleAppId: string, publicKey: string, environment: string): Promise<void> {
-    await this.db.prepare(`INSERT INTO app_attest_keys (app_id, key_id, apple_app_id, public_key, environment, sign_count)
-      VALUES (?1, ?2, ?3, ?4, ?5, 0) ON CONFLICT(app_id, key_id) DO NOTHING`)
-      .bind(appId, keyId, appleAppId, publicKey, environment).run();
+  evidence(appId: string, keyId: string): Promise<EnrollmentEvidence | null> {
+    return this.db.prepare("SELECT attestation,client_data_hash,attested_at FROM app_attest_evidence WHERE app_id = ?1 AND key_id = ?2")
+      .bind(appId, keyId).first<EnrollmentEvidence>();
+  }
+
+  async register(appId: string, keyId: string, appleAppId: string, publicKey: string, environment: string,
+                 attestation: string, clientDataHash: string): Promise<boolean> {
+    const results = await this.db.batch([
+      this.db.prepare(`INSERT INTO app_attest_keys (app_id,key_id,apple_app_id,public_key,environment,sign_count)
+        VALUES (?1,?2,?3,?4,?5,0) ON CONFLICT(app_id,key_id) DO UPDATE SET key_id = excluded.key_id
+        WHERE app_attest_keys.apple_app_id = excluded.apple_app_id AND app_attest_keys.public_key = excluded.public_key
+          AND app_attest_keys.environment = excluded.environment RETURNING key_id`)
+        .bind(appId, keyId, appleAppId, publicKey, environment),
+      this.db.prepare(`INSERT INTO app_attest_evidence (app_id,key_id,attestation,client_data_hash,attested_at)
+        SELECT ?1,?2,?6,?7,?8 WHERE EXISTS (SELECT 1 FROM app_attest_keys
+          WHERE app_id = ?1 AND key_id = ?2 AND apple_app_id = ?3 AND public_key = ?4 AND environment = ?5)
+        ON CONFLICT(app_id,key_id) DO NOTHING`)
+        .bind(appId, keyId, appleAppId, publicKey, environment, attestation, clientDataHash, Date.now()),
+    ]);
+    return results[0].results.length > 0;
+  }
+
+  async migrate(appId: string, keyId: string, appleAppId: string, publicKey: string, environment: string, signCount: number): Promise<boolean> {
+    const row = await this.db.prepare(`INSERT INTO app_attest_keys (app_id,key_id,apple_app_id,public_key,environment,sign_count)
+      VALUES (?1,?2,?3,?4,?5,?6) ON CONFLICT(app_id,key_id) DO UPDATE SET
+        sign_count = MAX(app_attest_keys.sign_count, excluded.sign_count)
+      WHERE app_attest_keys.apple_app_id = excluded.apple_app_id AND app_attest_keys.public_key = excluded.public_key
+        AND app_attest_keys.environment = excluded.environment RETURNING key_id`)
+      .bind(appId, keyId, appleAppId, publicKey, environment, signCount).first();
+    return row !== null;
   }
 
   async advance(appId: string, keyId: string, counter: number): Promise<boolean> {

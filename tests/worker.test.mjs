@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { createHash, generateKeyPairSync, sign } from "node:crypto";
-import { readFile } from "node:fs/promises";
+import { readFile, readdir } from "node:fs/promises";
 import { test } from "node:test";
 import { encode } from "cbor2";
 import { Miniflare, Log, LogLevel, convertV4MiniflareOptions } from "miniflare";
@@ -24,8 +24,10 @@ async function withWorker(run, bindings = {}) {
   }));
   try {
     const db = await mf.getD1Database("DB");
-    for (const sql of (await readFile("migrations/0001_app_attest.sql", "utf8")).split(";")) {
-      if (sql.trim()) await db.prepare(sql).run();
+    for (const file of (await readdir("migrations")).sort()) {
+      for (const sql of (await readFile(`migrations/${file}`, "utf8")).split(";")) {
+        if (sql.trim()) await db.prepare(sql).run();
+      }
     }
     await run(mf, db);
   } finally { await mf.dispose(); }
@@ -98,6 +100,12 @@ test("Apple's production attestation fixture enrolls and re-enrollment preserves
     assert.match(key.public_key, /BEGIN PUBLIC KEY/);
     const response = await post(mf, "challenge", { keyId: fixture.keyId, audience: "apnw", purpose: "assertion" });
     assert.equal((await response.json()).registered, true);
+    const shared = await (await post(mf, "key", { keyId: fixture.keyId, audience: "apnw" })).json();
+    assert.equal(shared.signCount, 7);
+    assert.equal(shared.publicKey, key.public_key);
+    assert.equal(shared.evidence.attestation, fixture.attestation);
+    assert.equal(shared.evidence.client_data_hash, createHash("sha256").update(challenge).digest("base64"));
+    assert.ok(shared.evidence.attested_at > 0);
   }, { APP_ATTEST_APPS: JSON.stringify({ one: { appleAppIds: ["V8H6LQ9448.io.uebelacker.AppAttestExample"], audiences: ["gateway", "apnw"] } }) });
 });
 
@@ -107,16 +115,16 @@ test("assertions verify exact payload bytes and use atomic counters shared acros
   await withWorker(async (mf, db) => {
     await db.prepare("INSERT INTO app_attest_keys VALUES ('one', ?1, ?2, ?3, 'production', 0, CURRENT_TIMESTAMP)")
       .bind(keyId, apps.one.appleAppIds[0], publicKey.export({ format: "pem", type: "spki" })).run();
-    async function proof(counter, audience = "gateway") {
+    async function proof(counter, audience = "gateway", binary = false) {
       const { challenge } = await (await post(mf, "challenge", { purpose: "assertion", audience })).json();
-      const payload = `test-v1\none\n${challenge}\nPOST\n/hello\n🌍`;
+      const payload = binary ? Buffer.concat([Buffer.from(challenge), Buffer.from([0, 255, 128, 1])]) : `test-v1\none\n${challenge}\nPOST\n/hello\n🌍`;
       const authenticatorData = Buffer.concat([sha256(apps.one.appleAppIds[0]), Buffer.alloc(5)]);
       authenticatorData.writeUInt32BE(counter, 33);
       const nonce = sha256(Buffer.concat([authenticatorData, sha256(payload)]));
       const assertion = Buffer.from(encode({
         signature: new Uint8Array(sign("sha256", nonce, privateKey)), authenticatorData: new Uint8Array(authenticatorData),
       })).toString("base64");
-      return { challenge, payload, assertion, audience };
+      return { challenge, ...(binary ? { payloadBase64: payload.toString("base64") } : { payload }), assertion, audience };
     }
     const original = await proof(1);
     assert.equal((await post(mf, "verify", original)).status, 200);
@@ -126,11 +134,46 @@ test("assertions verify exact payload bytes and use atomic counters shared acros
     const apnw = await proof(2, "apnw");
     assert.equal(await code(await post(mf, "verify", { ...apnw, audience: "gateway" })), "invalid_challenge");
     assert.equal((await post(mf, "verify", apnw)).status, 200);
-    const concurrent = await Promise.all([proof(3), proof(3, "apnw")]);
+    const binary = await proof(3, "apnw", true);
+    assert.equal((await post(mf, "verify", { ...binary, payload: "ambiguous" })).status, 400);
+    const verified = await post(mf, "verify", binary);
+    assert.equal(verified.status, 200);
+    assert.equal((await verified.json()).signCount, 3);
+    const concurrent = await Promise.all([proof(4), proof(4, "apnw")]);
     const statuses = await Promise.all(concurrent.map(async (body) => (await post(mf, "verify", body)).status));
     assert.deepEqual(statuses.sort(), [200, 401]);
-    assert.equal((await db.prepare("SELECT sign_count FROM app_attest_keys").first()).sign_count, 3);
+    assert.equal((await db.prepare("SELECT sign_count FROM app_attest_keys").first()).sign_count, 4);
   });
+});
+
+test("legacy key migration is explicitly audience scoped and never lowers counters or replaces keys", async () => {
+  const { publicKey } = generateKeyPairSync("ec", { namedCurve: "prime256v1" });
+  const value = { appleAppId: apps.one.appleAppIds[0], environment: "production", signCount: 9,
+    publicKey: publicKey.export({ format: "pem", type: "spki" }) };
+  await withWorker(async (mf) => {
+    assert.equal(await code(await post(mf, "migrate-key", value)), "audience_not_allowed");
+    assert.equal((await post(mf, "migrate-key", { ...value, audience: "apnw" })).status, 200);
+    assert.equal((await post(mf, "migrate-key", { ...value, audience: "apnw", signCount: 2 })).status, 200);
+    const lookup = await (await post(mf, "key", {})).json();
+    assert.equal(lookup.signCount, 9);
+    assert.equal(lookup.evidence, null);
+    const other = generateKeyPairSync("ec", { namedCurve: "prime256v1" });
+    assert.equal(await code(await post(mf, "migrate-key", { ...value, audience: "apnw", publicKey: other.publicKey.export({ format: "pem", type: "spki" }) })), "invalid_attestation");
+    assert.equal((await post(mf, "migrate-key", { ...value, audience: "apnw", signCount: -1 })).status, 400);
+    assert.equal((await post(mf, "migrate-key", { ...value, audience: "apnw", environment: "development" })).status, 400);
+    assert.equal((await post(mf, "key", { audience: "other" })).status, 401);
+  }, { APP_ATTEST_APPS: JSON.stringify({ ...apps, one: { ...apps.one, migrationAudiences: ["apnw"] } }) });
+});
+
+test("private health checks require valid configuration and a reachable database", async () => {
+  await withWorker(async (mf) => {
+    const response = await post(mf, "health", {});
+    assert.equal(response.status, 200);
+    assert.deepEqual(await response.json(), { ok: true });
+  });
+  await withWorker(async (mf) => {
+    assert.equal((await post(mf, "health", {})).status, 503);
+  }, { APP_ATTEST_APPS: "invalid" });
 });
 
 test("development attestations require opt-in and existing registrations can be revoked", async () => {

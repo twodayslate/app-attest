@@ -25,6 +25,8 @@ export function readConfig(env: Env): Config {
     if (!/^[a-zA-Z0-9._-]+$/.test(id) || !object(app) || !strings(app.appleAppIds) ||
       !app.appleAppIds.every((value) => /^[a-zA-Z0-9]+\.[a-zA-Z0-9._-]+$/.test(value)) ||
       !strings(app.audiences) || !app.audiences.every((value) => /^[a-zA-Z0-9._-]+$/.test(value)) ||
+      (app.migrationAudiences !== undefined && (!Array.isArray(app.migrationAudiences) ||
+        !app.migrationAudiences.every((value) => typeof value === "string" && (app.audiences as string[]).includes(value)))) ||
       (app.allowDevelopmentEnvironment !== undefined && typeof app.allowDevelopmentEnvironment !== "boolean")) {
       throw new Error("Invalid app registration");
     }
