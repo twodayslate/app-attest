@@ -1,5 +1,15 @@
+export interface ExtensionPolicy {
+  /** Require both properties even for older clients. Allowlisting a field always requires it. */
+  required?: boolean;
+  allowedValidationCategories?: number[];
+  allowedBundleVersions?: string[];
+}
+
 export interface AppRegistration {
   appleAppIds: string[];
+  /** Subset of appleAppIds using native macOS signing identifiers. */
+  macOSAppIds?: string[];
+  authenticatorExtensions?: ExtensionPolicy;
   audiences: string[];
   allowDevelopmentEnvironment?: boolean;
 }

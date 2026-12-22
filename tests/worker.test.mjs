@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { createHash, generateKeyPairSync, sign } from "node:crypto";
 import { readFile, readdir } from "node:fs/promises";
 import { test } from "node:test";
-import { encode } from "cbor2";
+import { decode, encode } from "cbor2";
 import { Miniflare, Log, LogLevel, convertV4MiniflareOptions } from "miniflare";
 
 const developerKey = "test-developer-key-with-at-least-32-characters";
@@ -12,9 +12,14 @@ const apps = {
 };
 const keyId = Buffer.alloc(32, 1).toString("base64");
 
-async function withWorker(run, bindings = {}, migrations) {
+const fixtureTime = Date.parse("2024-02-07T21:09:00Z");
+
+async function withWorker(run, bindings = {}, now, migrations) {
+  const bundle = await readFile(".wrangler/test-build/index.js", "utf8");
+  // Historical fixtures require the issuance clock. This shim exists only in this test isolate.
+  const script = now === undefined ? bundle : `Date.now = () => ${now};\n${bundle}`;
   const mf = new Miniflare(convertV4MiniflareOptions({
-    scriptPath: ".wrangler/test-build/index.js", modules: true,
+    script, modules: true,
     compatibilityDate: "2026-12-01", compatibilityFlags: ["nodejs_compat"],
     d1Databases: ["DB"], log: new Log(LogLevel.ERROR),
     bindings: {
@@ -82,31 +87,110 @@ test("challenges are single use, expire, and are scoped to audience, app, key, a
   });
 });
 
-test("Apple's production attestation fixture enrolls and re-enrollment preserves its counter", async () => {
-  const fixture = JSON.parse(await readFile("tests/fixtures/apple-attestation-production.json", "utf8"));
+const fixtureAppId = "V8H6LQ9448.io.uebelacker.AppAttestExample";
+const fixtureBindings = (options = {}) => ({
+  APP_ATTEST_APPS: JSON.stringify({ one: {
+    appleAppIds: [apps.one.appleAppIds[0], fixtureAppId], audiences: ["gateway", "apnw"], ...options,
+  } }),
+});
+
+async function seedEnrollment(db, time, name = "production") {
+  const fixture = JSON.parse(await readFile(`tests/fixtures/apple-attestation-${name}.json`, "utf8"));
   const challenge = Buffer.from(fixture.challenge, "base64").toString("utf8");
+  await db.prepare("INSERT INTO app_attest_challenges VALUES (?1, 'one', 'gateway', ?2, 'attestation', ?3)")
+    .bind(challenge, fixture.keyId, time + 60_000).run();
+  return { keyId: fixture.keyId, challenge, attestation: fixture.attestation };
+}
+
+test("invalid macOS identities and malformed extension policies fail configuration", async () => {
+  for (const options of [
+    { macOSAppIds: ["OTHER.example.mac"] },
+    { authenticatorExtensions: { allowedValidationCategories: [0] } },
+    { authenticatorExtensions: { allowedBundleVersions: [] } },
+    { authenticatorExtensions: { required: "true" } },
+  ]) {
+    await withWorker(async (mf) => {
+      const response = await post(mf, "challenge", { purpose: "attestation" });
+      assert.equal(response.status, 503);
+      assert.equal(await code(response), "auth_configuration_invalid");
+    }, fixtureBindings(options));
+  }
+});
+
+test("verified Apple enrollment stores the receipt and preserves counters on re-enrollment", async () => {
   await withWorker(async (mf, db) => {
-    async function enroll() {
-      await db.prepare("INSERT INTO app_attest_challenges VALUES (?1, 'one', 'gateway', ?2, 'attestation', ?3)")
-        .bind(challenge, fixture.keyId, Date.now() + 60_000).run();
-      const response = await post(mf, "attest", { keyId: fixture.keyId, challenge, attestation: fixture.attestation });
-      assert.equal(response.status, 200, await response.text());
-    }
-    await enroll();
+    const proof = await seedEnrollment(db, fixtureTime);
+    const response = await post(mf, "attest", proof);
+    assert.equal(response.status, 200, await response.text());
+    const evidence = await db.prepare("SELECT * FROM app_attest_evidence").first();
+    assert.equal(evidence.attestation, proof.attestation);
+    assert.equal(evidence.client_data_hash, createHash("sha256").update(proof.challenge).digest("base64"));
+    assert.deepEqual(Buffer.from(evidence.receipt), Buffer.from(decode(Buffer.from(proof.attestation, "base64")).attStmt.receipt));
     await db.prepare("UPDATE app_attest_keys SET sign_count = 7").run();
-    await enroll();
+    assert.equal((await post(mf, "attest", await seedEnrollment(db, fixtureTime))).status, 200);
     const key = await db.prepare("SELECT * FROM app_attest_keys").first();
     assert.equal(key.sign_count, 7);
     assert.match(key.public_key, /BEGIN PUBLIC KEY/);
-    const response = await post(mf, "challenge", { keyId: fixture.keyId, audience: "apnw", purpose: "assertion" });
-    assert.equal((await response.json()).registered, true);
-    const shared = await (await post(mf, "key", { keyId: fixture.keyId, audience: "apnw" })).json();
+    const status = await post(mf, "challenge", { keyId: proof.keyId, audience: "apnw", purpose: "assertion" });
+    assert.equal((await status.json()).registered, true);
+    const shared = await (await post(mf, "key", { keyId: proof.keyId, audience: "apnw" })).json();
     assert.equal(shared.signCount, 7);
     assert.equal(shared.publicKey, key.public_key);
-    assert.equal(shared.evidence.attestation, fixture.attestation);
-    assert.equal(shared.evidence.client_data_hash, createHash("sha256").update(challenge).digest("base64"));
+    assert.equal(shared.evidence.attestation, proof.attestation);
+    assert.equal(shared.evidence.client_data_hash, createHash("sha256").update(proof.challenge).digest("base64"));
     assert.ok(shared.evidence.attested_at > 0);
-  }, { APP_ATTEST_APPS: JSON.stringify({ one: { appleAppIds: ["V8H6LQ9448.io.uebelacker.AppAttestExample"], audiences: ["gateway", "apnw"] } }) });
+  }, fixtureBindings(), fixtureTime);
+});
+
+test("enrollment rolls back on D1 failures and the identical proof can be retried", async () => {
+  await withWorker(async (mf, db) => {
+    const proof = await seedEnrollment(db, fixtureTime);
+    for (const operation of ["INSERT ON app_attest_keys", "INSERT ON app_attest_evidence", "DELETE ON app_attest_challenges"]) {
+      await db.prepare(`CREATE TRIGGER outage BEFORE ${operation} BEGIN SELECT RAISE(ABORT, 'offline'); END`).run();
+      const failed = await post(mf, "attest", proof);
+      assert.equal(failed.status, 503);
+      assert.equal(await code(failed), "verification_unavailable");
+      await db.prepare("DROP TRIGGER outage").run();
+      assert.equal(await db.prepare("SELECT * FROM app_attest_keys").first(), null);
+      assert.equal(await db.prepare("SELECT * FROM app_attest_evidence").first(), null);
+      assert.equal((await db.prepare("SELECT challenge FROM app_attest_challenges").first()).challenge, proof.challenge);
+    }
+    const results = await Promise.all([post(mf, "attest", proof), post(mf, "attest", proof)]);
+    assert.deepEqual(results.map((r) => r.status).sort(), [200, 401]);
+    assert.equal(await code(results.find((r) => !r.ok)), "invalid_challenge");
+    assert.equal(await db.prepare("SELECT * FROM app_attest_challenges").first(), null);
+    // A client that missed the successful response can resume with the same key.
+    const resumed = await post(mf, "challenge", { keyId: proof.keyId, purpose: "attestation" });
+    assert.equal((await resumed.json()).registered, true);
+  }, fixtureBindings(), fixtureTime);
+});
+
+test("enrollment rejects out-of-window certificates, stale receipts and missing required evidence", async () => {
+  for (const [now, options] of [
+    [Date.now(), {}],
+    [fixtureTime + 300_000, {}],
+    [fixtureTime, { macOSAppIds: [fixtureAppId] }],
+    [fixtureTime, { authenticatorExtensions: { required: true } }],
+    [fixtureTime, { authenticatorExtensions: { allowedBundleVersions: ["10"] } }],
+  ]) {
+    await withWorker(async (mf, db) => {
+      const proof = await seedEnrollment(db, now);
+      assert.equal(await code(await post(mf, "attest", proof)), "invalid_attestation");
+      assert.equal(await db.prepare("SELECT * FROM app_attest_keys").first(), null);
+      assert.equal(await db.prepare("SELECT * FROM app_attest_evidence").first(), null);
+    }, fixtureBindings(options), now);
+  }
+});
+
+test("Apple sandbox receipts enroll only with development enabled", async () => {
+  const time = Date.parse("2024-02-04T20:28:00Z");
+  for (const allowDevelopmentEnvironment of [false, true]) {
+    await withWorker(async (mf, db) => {
+      const proof = await seedEnrollment(db, time, "development");
+      const response = await post(mf, "attest", proof);
+      assert.equal(response.status, allowDevelopmentEnvironment ? 200 : 401, await response.text());
+    }, fixtureBindings({ allowDevelopmentEnvironment }), time);
+  }
 });
 
 test("assertions verify exact payload bytes and use atomic counters shared across audiences", async () => {
@@ -115,34 +199,48 @@ test("assertions verify exact payload bytes and use atomic counters shared acros
   await withWorker(async (mf, db) => {
     await db.prepare("INSERT INTO app_attest_keys VALUES ('one', ?1, ?2, ?3, 'production', 0, CURRENT_TIMESTAMP)")
       .bind(keyId, apps.one.appleAppIds[0], publicKey.export({ format: "pem", type: "spki" })).run();
-    async function proof(counter, audience = "gateway", binary = false) {
+    async function proof(counter, audience = "gateway", extensions, format = "text") {
       const { challenge } = await (await post(mf, "challenge", { purpose: "assertion", audience })).json();
-      const payload = binary ? Buffer.concat([Buffer.from(challenge), Buffer.from([0, 255, 128, 1])]) : `test-v1\none\n${challenge}\nPOST\n/hello\n🌍`;
-      const authenticatorData = Buffer.concat([sha256(apps.one.appleAppIds[0]), Buffer.alloc(5)]);
+      const payload = format === "binary" ? Buffer.concat([Buffer.from(challenge), sha256("binding")]) :
+        format === "json" ? JSON.stringify({ appId: "one", challenge }) :
+        format === "different" ? JSON.stringify({ challenge: "unrelated", comment: challenge }) :
+        `test-v1\none\n${challenge}\nPOST\n/hello\n🌍`;
+      const authenticatorData = Buffer.concat([sha256(apps.one.appleAppIds[0]), Buffer.alloc(5),
+        extensions ? encode(extensions) : Buffer.alloc(0)]);
       authenticatorData.writeUInt32BE(counter, 33);
       const nonce = sha256(Buffer.concat([authenticatorData, sha256(payload)]));
       const assertion = Buffer.from(encode({
         signature: new Uint8Array(sign("sha256", nonce, privateKey)), authenticatorData: new Uint8Array(authenticatorData),
       })).toString("base64");
-      return { challenge, ...(binary ? { payloadBase64: payload.toString("base64") } : { payload }), assertion, audience };
+      const signed = Buffer.isBuffer(payload) ? { payloadBase64: payload.toString("base64") } : { payload };
+      return { challenge, ...signed, assertion, audience };
     }
     const original = await proof(1);
     assert.equal((await post(mf, "verify", original)).status, 200);
     assert.equal(await code(await post(mf, "verify", original)), "invalid_challenge");
     const changed = await proof(2);
-    assert.equal(await code(await post(mf, "verify", { ...changed, payload: "changed" })), "invalid_assertion");
-    const apnw = await proof(2, "apnw");
+    assert.equal(await code(await post(mf, "verify", { ...changed, payload: changed.payload + "changed" })), "invalid_assertion");
+    const unrelated = await proof(2, "gateway", undefined, "different");
+    assert.equal(await code(await post(mf, "verify", unrelated)), "invalid_assertion");
+    const apnw = await proof(2, "apnw", undefined, "binary");
     assert.equal(await code(await post(mf, "verify", { ...apnw, audience: "gateway" })), "invalid_challenge");
-    assert.equal((await post(mf, "verify", apnw)).status, 200);
-    const binary = await proof(3, "apnw", true);
-    assert.equal((await post(mf, "verify", { ...binary, payload: "ambiguous" })).status, 400);
-    const verified = await post(mf, "verify", binary);
+    assert.equal((await post(mf, "verify", { ...apnw, payload: "ambiguous" })).status, 400);
+    const verified = await post(mf, "verify", apnw);
     assert.equal(verified.status, 200);
-    assert.equal((await verified.json()).signCount, 3);
-    const concurrent = await Promise.all([proof(4), proof(4, "apnw")]);
+    const result = await verified.json();
+    assert.equal(result.method, "app_attest");
+    assert.equal(result.signCount, 2);
+    const encodedText = await proof(3, "apnw");
+    const encoded = { ...encodedText, payload: undefined, payloadBase64: Buffer.from(encodedText.payload).toString("base64") };
+    assert.equal((await post(mf, "verify", encoded)).status, 200);
+    const extension = { apple_bundle_version_01: "42", apple_validation_category_01: Uint8Array.of(4, 0, 0, 0) };
+    const wrongCategory = { ...extension, apple_validation_category_01: Uint8Array.of(0, 0, 0, 0) };
+    assert.equal(await code(await post(mf, "verify", await proof(4, "gateway", wrongCategory))), "invalid_assertion");
+    assert.equal((await post(mf, "verify", await proof(4, "gateway", extension, "json"))).status, 200);
+    const concurrent = await Promise.all([proof(5), proof(5, "apnw")]);
     const statuses = await Promise.all(concurrent.map(async (body) => (await post(mf, "verify", body)).status));
     assert.deepEqual(statuses.sort(), [200, 401]);
-    assert.equal((await db.prepare("SELECT sign_count FROM app_attest_keys").first()).sign_count, 4);
+    assert.equal((await db.prepare("SELECT sign_count FROM app_attest_keys").first()).sign_count, 5);
   });
 });
 
@@ -155,12 +253,12 @@ test("private health checks require valid configuration and the complete databas
   await withWorker(async (mf) => {
     assert.equal((await post(mf, "health", {})).status, 503);
   }, { APP_ATTEST_APPS: "invalid" });
-  for (const migrations of [[], ["0001_app_attest.sql"]]) {
+  for (const migrations of [[], ["0001_app_attest.sql"], ["0001_app_attest.sql", "0002_enrollment_evidence.sql"]]) {
     await withWorker(async (mf) => {
       const response = await post(mf, "health", {});
       assert.equal(response.status, 503);
       assert.equal(await code(response), "verification_unavailable");
-    }, {}, migrations);
+    }, {}, undefined, migrations);
   }
 });
 

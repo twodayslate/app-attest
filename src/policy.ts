@@ -1,0 +1,72 @@
+import { decode } from "cbor2";
+import { fromBER, OctetString, Sequence, Constructed } from "asn1js";
+import type { ExtensionPolicy } from "./types";
+
+export const cborOptions = { rejectDuplicateKeys: true, maxDepth: 16 };
+
+export interface ExtensionValues {
+  validationCategory?: number;
+  bundleVersion?: string;
+}
+
+// The same distribution and version policy applies at enrollment and on each assertion.
+// Legacy OS versions may omit these extensions. An allowlist requires its field.
+export function allowedExtensions(values: ExtensionValues, policy: ExtensionPolicy | undefined,
+                                  environment: "development" | "production"): boolean {
+  const { validationCategory, bundleVersion } = values;
+  const categories = policy?.allowedValidationCategories;
+  const versions = policy?.allowedBundleVersions;
+  if (validationCategory === undefined) {
+    if (policy?.required || categories) return false;
+  } else {
+    const allowed = categories ?? (environment === "development" ? [2, 3, 4, 5, 6] : [2, 4, 5, 6]);
+    if (!allowed.includes(validationCategory)) return false;
+  }
+  if (bundleVersion === undefined) return !policy?.required && !versions;
+  return bundleVersion.trim().length > 0 && (!versions || versions.includes(bundleVersion));
+}
+
+export function assertionExtensions(data: Uint8Array): ExtensionValues {
+  // RP ID, flags and counter occupy the first 37 bytes. Some Apple encoders
+  // append extensions without setting the WebAuthn extension-data bit.
+  if (data.length < 37 || (data[32] & 0x40)) throw new Error("Malformed assertion data");
+  if (data.length === 37 && !(data[32] & 0x80)) return {};
+  const map = decode(data.subarray(37), { ...cborOptions, preferMap: true });
+  if (!(map instanceof Map)) throw new Error("Invalid assertion extensions");
+  if ((map.has("apple_validation_category_01") && map.has("validationCategory")) ||
+      (map.has("apple_bundle_version_01") && map.has("bundleVersion"))) {
+    throw new Error("Ambiguous assertion extensions");
+  }
+  const values: ExtensionValues = {};
+  const category = map.has("apple_validation_category_01") ? "apple_validation_category_01" : "validationCategory";
+  const version = map.has("apple_bundle_version_01") ? "apple_bundle_version_01" : "bundleVersion";
+  if (map.has(category)) {
+    const value = map.get(category);
+    if (value instanceof Uint8Array && value.length === 4) values.validationCategory = Buffer.from(value).readUInt32LE();
+    else if (category === "validationCategory" && Number.isInteger(value)) values.validationCategory = value;
+    else throw new Error("Invalid validation category");
+  }
+  if (map.has(version)) {
+    const value = map.get(version);
+    if (typeof value !== "string") throw new Error("Invalid bundle version");
+    values.bundleVersion = value;
+  }
+  return values;
+}
+
+// Apple's fixed macOS policy for SIP and Full Security, OID 1.2.840.113635.100.8.6.
+const macPolicy = Buffer.from("MEAMAjExMDowCQwCb2uhAwEB/zAJDAJvYaEDAQH/MAsMBG9kZWyhAwEB/zAVDARvc2duoAYMBHJzZWMwBaYDAgEB", "base64");
+
+export function verifyMacPolicy(encoded: ArrayBuffer): void {
+  const { result, offset } = fromBER(encoded);
+  if (offset !== encoded.byteLength || !(result instanceof Sequence) || result.valueBlock.value.length !== 1) {
+    throw new Error("Invalid macOS key policy");
+  }
+  let [item] = result.valueBlock.value;
+  if (item instanceof Constructed && item.idBlock.tagClass === 3 && item.valueBlock.value.length === 1) {
+    [item] = item.valueBlock.value;
+  }
+  if (!(item instanceof OctetString) || !macPolicy.equals(new Uint8Array(item.getValue()))) {
+    throw new Error("Unsupported macOS key policy");
+  }
+}

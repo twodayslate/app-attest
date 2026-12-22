@@ -45,6 +45,45 @@ rotation. Remove old keys after clients migrate. Keep credentials out of release
 binaries. Omitting this secret disables developer authentication. App registrations
 can be a variable or secret; malformed configuration returns HTTP 503.
 
+### Apple verification policy
+
+For native macOS, put the App ID prefix and **signing identifier** in
+`appleAppIds`, and list that same identity in `macOSAppIds`. Use distinct
+identities for platforms that require different policies. The server requires
+Apple's SIP and Full Security ACL for each listed Mac identity. An iOS
+certificate can also contain the ACL extension, with a different value.
+
+This example requires both Apple build properties.
+
+```json
+{
+  "app-one": {
+    "appleAppIds": ["TEAM123456.com.example.one", "TEAM123456.com.example.one.mac"],
+    "macOSAppIds": ["TEAM123456.com.example.one.mac"],
+    "audiences": ["gateway", "apnw"],
+    "authenticatorExtensions": {
+      "required": true,
+      "allowedValidationCategories": [2, 4, 6],
+      "allowedBundleVersions": ["41", "42"]
+    }
+  }
+}
+```
+
+The default accepts older clients without the optional extensions. When present,
+a version must be nonempty and a distribution category must be TestFlight (2),
+App Store (4), enterprise/ad hoc (5) or Developer ID (6). Development attestations
+also allow a development signature (3). A configured list replaces the default
+and requires its field. `required` requires both. These checks apply to enrollment,
+stored enrollment metadata and each signed assertion. Include supported older
+builds during rollout. Tightening a policy can require clients to re-enroll.
+
+The Worker verifies the credential chain and validity dates, then independently
+checks the signed CMS receipt against Apple's G3 root, the attested certificate,
+App ID, challenge hash, environment when present, type, creation time and expiry.
+It saves the verified receipt in D1 with the enrollment. Subsequent fraud metric
+refreshes are outside this service. See [Apple's receipt verification guide](https://developer.apple.com/documentation/devicecheck/assessing-fraud-risk).
+
 ## Deploy
 
 1. Run `npm ci`.
@@ -54,6 +93,10 @@ can be a variable or secret; malformed configuration returns HTTP 503.
    using `npx wrangler secret put NAME --env production` (enter JSON at the prompt).
 4. Apply `npx wrangler d1 migrations apply app_attest --remote --env production`.
 5. Run `npm run deploy`. Deploy callers after this Worker exists.
+
+Apply migrations through `0003_verified_receipts.sql` before sending traffic.
+Existing keys keep their counters. The migration leaves historical evidence
+unverified. It cannot reconstruct a fresh receipt or a missing platform policy.
 
 The production Worker is named `app-attest`; development is
 `app-attest-development`. Create/configure a separate development database and
@@ -154,6 +197,13 @@ claim about what was signed. Include a format version, app, challenge, method,
 path/query, authorization-relevant headers, and a digest of the exact body.
 Return challenges to the client, let the client reproduce that same format, and
 send its assertion together with the server-constructed payload to `/v1/verify`.
+For `payload`, use LF-separated lines beginning with version, app ID and
+challenge, or a JSON object with a top-level `challenge` and matching `appId` if
+supplied. For binary `payloadBase64`, put the UTF-8 challenge first, followed by
+the request digest. Base64 of either supported text format is also accepted.
+Supply only one payload field. The Worker checks the challenge against the
+signed data. The caller remains responsible for including the actual request.
+
 Payload strings are limited to 64,000 UTF-16 code units; JSON request bodies to
 128,000. Attestation/assertion blobs use canonical base64, limited to 48,000
 characters. Decode failures are rejected.
@@ -184,6 +234,24 @@ to the caller: keep its policy in observation mode, collect migration metrics,
 then enforce per service or globally when apps have migrated. Legacy clients need
 not contact this Worker. Developer credentials do not prove device authenticity.
 
+### Enrollment recovery
+
+Keep the key ID, original audience, challenge and attestation together until
+enrollment is confirmed. D1 commits the registration, evidence, verified receipt
+and challenge consumption together. A failed write rolls back all four.
+
+1. After a timeout or 503, request a challenge for the same app and key. If
+   `registered` is true, get an assertion challenge and proceed with that key.
+2. Otherwise retry the **original** attestation through the original audience
+   while its challenge and receipt remain valid. Use bounded backoff. A newly
+   issued challenge cannot replace the one in the proof.
+3. An invalid proof consumes its challenge. After a definitive 401, recheck
+   registration in case another submission committed. If still unregistered and
+   the proof is invalid or expired, restart enrollment with a new key.
+
+Do not retry a protected business operation automatically. Reconciliation here
+applies only to key enrollment.
+
 ## Validation
 
 ```sh
@@ -191,11 +259,12 @@ npm run typecheck
 npm test
 ```
 
-Tests run the bundled Worker in Workerd with real D1 operations. They cover the
-public Apple production attestation fixture, exact payload verification, app and
-audience scope, expiration, replay rejection, atomic counters, developer keys,
-and configuration failures. Live enrollment still requires a signed host app
-with the App Attest capability on a supported physical Apple device.
+Tests run the bundled Worker in Workerd with local D1, plus focused policy
+and receipt tests in Node. They cover production and development attestations,
+receipt signatures and freshness, certificate dates, challenge binding, scope,
+atomic counters, concurrent enrollment, D1 failures, retries and configuration.
+Live enrollment still requires a signed host app with the App Attest capability
+on a supported physical Apple device.
 
 References: [Apple server verification](https://developer.apple.com/documentation/devicecheck/validating-apps-that-connect-to-your-server),
 [Cloudflare service bindings](https://developers.cloudflare.com/workers/runtime-apis/bindings/service-bindings/).

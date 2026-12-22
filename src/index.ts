@@ -1,6 +1,7 @@
 import { createHash, timingSafeEqual } from "node:crypto";
 import { readConfig } from "./config";
-import { attest, assertRequest, decodeBase64 } from "./apple";
+import { attest, assertRequest, bindsChallenge, decodeBase64 } from "./apple";
+import { allowedExtensions } from "./policy";
 import { AuthStore } from "./store";
 import type { AppRegistration, Env, Failure, VerificationCode } from "./types";
 
@@ -25,7 +26,11 @@ function validDeveloperKey(value: string, keys: string[]): boolean {
 
 function accepted(key: Awaited<ReturnType<AuthStore["key"]>>, app: AppRegistration): boolean {
   return key !== null && app.appleAppIds.includes(key.apple_app_id) &&
-    (key.environment === "production" || app.allowDevelopmentEnvironment === true);
+    (key.environment === "production" || app.allowDevelopmentEnvironment === true) &&
+    (!app.macOSAppIds?.includes(key.apple_app_id) || key.mac_policy_verified === 1) &&
+    allowedExtensions({
+      validationCategory: key.validation_category ?? undefined, bundleVersion: key.bundle_version ?? undefined,
+    }, app.authenticatorExtensions, key.environment);
 }
 
 async function handle(request: Request, env: Env): Promise<Response> {
@@ -36,11 +41,13 @@ async function handle(request: Request, env: Env): Promise<Response> {
   let config;
   try { config = readConfig(env); }
   catch { return failure("auth_configuration_invalid", 503); }
+
   if (operation === "/v1/health") {
     await env.DB.batch([
       env.DB.prepare("SELECT app_id,key_id,apple_app_id,public_key,environment,sign_count FROM app_attest_keys LIMIT 0"),
       env.DB.prepare("SELECT challenge,app_id,audience,key_id,purpose,expires_at FROM app_attest_challenges LIMIT 0"),
-      env.DB.prepare("SELECT app_id,key_id,attestation,client_data_hash,attested_at FROM app_attest_evidence LIMIT 0"),
+      env.DB.prepare(`SELECT app_id,key_id,attestation,client_data_hash,attested_at,receipt,
+        validation_category,bundle_version,mac_policy_verified FROM app_attest_evidence LIMIT 0`),
     ]);
     return json({ ok: true });
   }
@@ -75,7 +82,8 @@ async function handle(request: Request, env: Env): Promise<Response> {
     if (typeof keyId !== "string" || decodeBase64(keyId).length !== 32) throw new Error("Invalid key ID");
   } catch { return failure(operation === "/v1/verify" ? "invalid_assertion" : "invalid_request", 400); }
 
-  const key = await store.key(appId, keyId as string);
+  // An enrollment only needs a live challenge. The conditional key insert handles conflicts.
+  const key = operation === "/v1/attest" ? null : await store.key(appId, keyId as string);
   if (operation === "/v1/key") {
     if (!accepted(key, app) || !key) return failure("unknown_key");
     return json({ ok: true, appId, audience, appleAppId: key.apple_app_id, environment: key.environment,
@@ -92,13 +100,16 @@ async function handle(request: Request, env: Env): Promise<Response> {
   if (typeof body.challenge !== "string" || body.challenge.length > 100) return failure("invalid_request", 400);
   if (operation === "/v1/attest") {
     if (typeof body.attestation !== "string") return failure("invalid_request", 400);
-    if (!await store.consume(body.challenge, appId, audience, keyId as string, "attestation")) return failure("invalid_challenge");
+    if (!await store.canEnroll(body.challenge, appId, audience, keyId as string)) return failure("invalid_challenge");
     let verified;
     try { verified = await attest(app, keyId as string, body.challenge, body.attestation); }
-    catch { return failure("invalid_attestation"); }
-    if (!await store.register(appId, keyId as string, verified.appleAppId, verified.publicKey, verified.environment,
-      body.attestation, createHash("sha256").update(body.challenge).digest("base64"))) return failure("invalid_attestation");
-    return json({ ok: true });
+    catch {
+      // Definitive proof failures are single use. Storage errors propagate as 503.
+      const consumed = await store.consume(body.challenge, appId, audience, keyId as string, "attestation");
+      return failure(consumed ? "invalid_attestation" : "invalid_challenge");
+    }
+    const result = await store.enroll(body.challenge, appId, audience, body.attestation, verified);
+    return result === "ok" ? json({ ok: true }) : failure(result);
   }
 
   if (!key || !accepted(key, app)) return failure("unknown_key");
@@ -117,8 +128,11 @@ async function handle(request: Request, env: Env): Promise<Response> {
   }
   if (!await store.consume(body.challenge, appId, audience, keyId as string, "assertion")) return failure("invalid_challenge");
   let counter;
-  try { counter = await assertRequest(key, body.assertion, payload); }
-  catch { return failure("invalid_assertion"); }
+  try {
+    const clientData = typeof body.payload === "string" ? body.payload : payload;
+    if (!bindsChallenge(clientData, appId, body.challenge)) return failure("invalid_assertion");
+    counter = assertRequest(app, key, body.assertion, payload);
+  } catch { return failure("invalid_assertion"); }
   if (!Number.isSafeInteger(counter) || counter <= key.sign_count || !await store.advance(appId, keyId as string, counter)) {
     return failure("invalid_counter");
   }
